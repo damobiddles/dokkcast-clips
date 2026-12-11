@@ -45,15 +45,23 @@ async function load() {
     S.clients = (st.clients || []).sort((a, b) => a.name.localeCompare(b.name));
     S.episodes = (st.episodes || []).sort(newest);
     S.err = "";
+    if (S.offline) { S.offline = false; showNotice(""); }
   } catch (e) {
+    if (S.loaded && e.status !== 404 && e.status !== 403) { S.offline = true; showNotice("Couldn't refresh. Check your connection."); return; }
     S.err = e.status === 404 ? "This link doesn't open anything any more. Ask whoever sent it for a new one."
           : e.status === 403 ? "The admin key isn't right any more. Lock, then unlock again."
           : "The clips couldn't load. Check your connection and reload.";
     if (e.status === 404) S.episodes = [];
   }
   S.loaded = true;
-  if (!S.busy) { render(); renderAdmin(); }
+  if (S.busy) return;
+  render();
+  // the minute's refresh mustn't undo a half-done change in Manage (an open dropdown, a "press again", a rename)
+  const a = $("admin");
+  const busyHere = a.contains(document.activeElement) && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (!busyHere && !a.querySelector("[data-armed='1'], .renaming")) renderAdmin();
 }
+function showNotice(text) { const n = $("notice"); n.textContent = text; n.hidden = !text; }
 
 // ---------- the library
 function libraryEpisodes() {
@@ -79,7 +87,7 @@ function render() {
       (loose || !S.clients.length ? `<option value="none">No client yet (${loose})</option>` : "");
     $("view").value = S.view;
   }
-  const title = S.client ? S.client.name : S.admin ? "Posting Desk" : (S.episodes[0] || {}).title || "Posting Desk";
+  const title = S.client ? S.client.name : S.admin ? "Posting Desk" : LINKED && !S.loaded ? "" : (S.episodes[0] || {}).title || "Posting Desk";
   $("h1").textContent = title;
   document.title = title === "Posting Desk" ? title : title + " · Posting Desk";
 
@@ -87,11 +95,12 @@ function render() {
   if (!eps.some(e => e.id === S.ep)) S.ep = eps[0] ? eps[0].id : "";
   const nav = $("eps-nav");
   nav.innerHTML = eps.length > 1 ? eps.map(e => `<button class="tab" data-ep="${esc(e.id)}" aria-pressed="${e.id === S.ep}">${esc(e.title)}
-      <span class="n">${(e.posts || []).length}</span></button>`).join("") : "";
-  nav.querySelectorAll("[data-ep]").forEach(b => b.onclick = () => { S.ep = b.dataset.ep; render(); window.scrollTo({ top: 0 }); });
+      <span class="n" aria-label="${(e.posts || []).length} clips">${(e.posts || []).length}</span></button>`).join("") : "";
+  nav.querySelectorAll("[data-ep]").forEach(b => b.onclick = () => { S.ep = b.dataset.ep; render(); window.scrollTo({ top: 0, behavior: "smooth" }); });
+  const on = nav.querySelector('[aria-pressed="true"]'); if (on) on.scrollIntoView({ block: "nearest", inline: "nearest" });
 
   const list = $("list");
-  if (!S.loaded) { list.innerHTML = `<div class="empty"><b>Loading the clips</b>This takes a moment.</div>`; return; }
+  if (!S.loaded) { list.innerHTML = `<div class="skel" aria-label="Loading the clips"><i></i><i></i></div>`.repeat(2); return; }
   if (S.err) { list.dataset.sig = ""; list.innerHTML = `<div class="empty"><b>Something's not right</b>${esc(S.err)}</div>`; return; }
   if (!eps.length) {
     list.dataset.sig = "";
@@ -107,6 +116,7 @@ function render() {
   const head = document.createElement("div"); head.className = "ep-head";
   head.innerHTML = `<h2>${esc(ep.title)}</h2><span class="note">${(ep.posts || []).length} clip${(ep.posts || []).length === 1 ? "" : "s"}${ep.addedAt ? " · added " + esc(niceDate(ep.addedAt)) : ""}</span>`;
   list.replaceChildren(head, ...[...(ep.posts || [])].sort(byClip).map(p => clipCard(ep, p)));
+  list.classList.remove("in"); void list.offsetWidth; list.classList.add("in");
 }
 
 function clipCard(e, p) {
@@ -168,6 +178,7 @@ async function copy(btn, text) {
 function flash(btn, msg, ms = 1400) {
   if (!btn.dataset.label) btn.dataset.label = btn.textContent;
   btn.textContent = msg; btn.classList.add("done-msg");
+  $("live").textContent = msg;
   clearTimeout(btn._t); btn._t = setTimeout(() => { btn.textContent = btn.dataset.label; btn.classList.remove("done-msg"); }, ms);
 }
 // a button that needs a second press within 4 seconds, for things that can't be undone
@@ -198,10 +209,18 @@ $("zip").onchange = ev => { const f = ev.target.files[0]; if (f) addZip(f); };
 $("client-form").onsubmit = async ev => {
   ev.preventDefault();
   const name = $("client-name").value.trim(); if (!name) return;
-  try { const r = await send("/api/client", "POST", { name }); $("client-name").value = ""; S.view = r.client.id; local.set("desk.view", S.view); load(); }
+  $("client-note").textContent = "";
+  try { const r = await send("/api/client", "POST", { name }); $("client-name").value = ""; S.view = r.client.id; local.set("desk.view", S.view); $("client-name").blur(); load(); }
   catch (e) { $("client-note").textContent = e.message; }
 };
 
+let zipping = null;
+const zipLib = () => zipping || (zipping = new Promise((ok, no) => {
+  if (window.JSZip) return ok();
+  const t = document.createElement("script"); t.src = "jszip.min.js"; t.onload = ok;
+  t.onerror = () => { zipping = null; no(new Error("Couldn't load the zip reader. Check your connection and try again.")); };
+  document.head.appendChild(t);
+}));
 function readKit(html) {
   const m = html.match(/const D = (\{[\s\S]*?\});\s*\n\s*const NAMES/);
   if (!m) throw new Error("This zip's kit.html doesn't have the posts in it. Make the kit again in Offcuts and try once more.");
@@ -229,6 +248,7 @@ async function addZip(file) {
   up.hidden = false; bar.style.width = "0%"; $("add").disabled = true; S.busy = true;
   try {
     say("Opening the zip…");
+    await zipLib();
     const zip = await JSZip.loadAsync(file);
     const kits = Object.keys(zip.files).filter(n => /(^|\/)kit\.html$/.test(n) && !/__MACOSX/.test(n)).sort((a, b) => a.length - b.length);
     if (!kits.length) throw new Error("There's no kit.html in this zip. Choose an episode zip from Ready to post.");
@@ -282,6 +302,7 @@ async function addZip(file) {
       body: JSON.stringify({ title, episode: D.episode || title, tz: D.tz || "Europe/London", posts, files: Object.values(ids), addedAt: new Date().toISOString(),
               client: $("add-client").value || undefined }) });
     const bad = Object.keys(failed).length;
+    if ($("add-client").value) { S.view = $("add-client").value; local.set("desk.view", S.view); }
     say(`${title} is on the desk: ${posts.length} posts${bad ? `. ${bad} file${bad > 1 ? "s" : ""} couldn't be uploaded, and their posts say so` : ""}. It's in its client's library.`, !!bad);
   } catch (err) {
     say(err && err.message ? err.message : "That zip couldn't be read. Try again.", true);
@@ -303,20 +324,33 @@ function renderAdmin() {
       <button class="primary c-link">Copy link</button><a class="btn" href="${esc(clientUrl(c.share))}" target="_blank" rel="noopener">Open ↗</a>
       <button class="ren">Rename</button><button class="n-link">New link</button><button class="rm">Remove</button>`;
     row.querySelector(".c-link").onclick = ev => copy(ev.currentTarget, clientUrl(c.share));
-    row.querySelector(".ren").onclick = async () => {
-      const name = prompt("Client name", c.name); if (!name || name.trim() === c.name) return;
-      await send(`/api/client/${c.id}`, "PATCH", { name: name.trim() }).catch(e => alert(e.message)); load();
+    row.querySelector(".ren").onclick = () => {
+      const label = row.querySelector(".name");
+      label.classList.add("renaming");
+      label.innerHTML = `<form class="row"><input type="text" value="${esc(c.name)}" aria-label="Client name" maxlength="80"><button class="primary" type="submit">Save</button><button type="button" class="ghost">Cancel</button></form>`;
+      const f = label.querySelector("form"), input = f.querySelector("input");
+      input.focus(); input.select();
+      f.querySelector(".ghost").onclick = () => { label.classList.remove("renaming"); renderAdmin(); };
+      f.onsubmit = async ev => {
+        ev.preventDefault();
+        const name = input.value.trim();
+        if (name && name !== c.name) { try { await send(`/api/client/${c.id}`, "PATCH", { name }); } catch (e) { $("client-note").textContent = e.message; } }
+        label.classList.remove("renaming"); load();
+      };
     };
     row.querySelector(".n-link").onclick = async ev => {
-      if (!armed(ev.currentTarget, "Old link stops working. Press again", "New link")) return;
-      ev.currentTarget.disabled = true;
-      await send(`/api/client/${c.id}/newlink`, "POST").catch(() => {}); load();
+      const b = ev.currentTarget;
+      if (!armed(b, "Old link stops working. Press again", "New link")) return;
+      b.disabled = true;
+      try { await send(`/api/client/${c.id}/newlink`, "POST"); } catch (e) { $("client-note").textContent = "Couldn't make a new link. Try again."; }
+      b.dataset.armed = ""; load();
     };
     row.querySelector(".rm").onclick = async ev => {
       const b = ev.currentTarget;
       if (count(c.id)) { flash(b, "Move or remove its episodes first", 2500); return; }
       if (!armed(b, "Press again to remove", "Remove")) return;
-      await send(`/api/client/${c.id}`, "DELETE").catch(e => flash(b, e.message, 2500)); load();
+      try { await send(`/api/client/${c.id}`, "DELETE"); } catch (e) { $("client-note").textContent = e.message; }
+      b.dataset.armed = ""; load();
     };
     $("clients").appendChild(row);
   }
@@ -329,13 +363,17 @@ function renderAdmin() {
       <label class="note">Client <select class="mv" aria-label="Client for ${esc(e.title)}">${S.clients.map(c => `<option value="${esc(c.id)}" ${c.id === e.client ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
         <option value="" ${known ? "" : "selected"}>No client yet</option></select></label>
       <button class="rm">Remove</button>`;
-    row.querySelector(".mv").onchange = async ev => { await send(`/api/episode/${e.id}`, "PATCH", { client: ev.target.value }).catch(er => alert(er.message)); load(); };
+    row.querySelector(".mv").onchange = async ev => {
+      ev.target.disabled = true;
+      try { await send(`/api/episode/${e.id}`, "PATCH", { client: ev.target.value }); } catch (er) { $("client-note").textContent = er.message; }
+      ev.target.blur(); load();
+    };
     row.querySelector(".rm").onclick = async ev => {
       const b = ev.currentTarget;
       if (!armed(b, "Press again to remove", "Remove")) return;
       b.disabled = true; b.textContent = "Removing…";
-      try { await api(`/api/episode/${e.id}`, { method: "DELETE" }); load(); }
-      catch (er) { b.disabled = false; b.textContent = "Couldn't remove it. Try again"; }
+      try { await api(`/api/episode/${e.id}`, { method: "DELETE" }); b.dataset.armed = ""; load(); }
+      catch (er) { b.disabled = false; b.dataset.armed = ""; b.textContent = "Couldn't remove it. Try again"; }
     };
     return row;
   }));
@@ -344,6 +382,7 @@ function renderAdmin() {
 // ---------- help and start
 $("help-btn").onclick = () => { const h = $("help"); h.hidden = !h.hidden; $("help-btn").setAttribute("aria-expanded", String(!h.hidden)); };
 $("help-close").onclick = () => { $("help").hidden = true; $("help-btn").setAttribute("aria-expanded", "false"); };
+document.addEventListener("keydown", ev => { if (ev.key === "Escape" && !$("help").hidden) $("help-close").click(); });
 render();
 load();
 setInterval(() => { if (!document.hidden && !S.busy) load(); }, 60000);

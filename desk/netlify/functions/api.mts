@@ -20,6 +20,7 @@ import type { Config, Context } from "@netlify/functions"
 
 const store = () => getStore({ name: "desk", consistency: "strong" })
 const SAFE = /^[A-Za-z0-9_-]{1,80}$/
+const TYPES = new Set(["video/mp4", "video/quicktime", "image/png", "image/jpeg"])
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { "cache-control": "no-store" } })
 const isAdmin = (req: Request) => {
   const key = Netlify.env.get("ADMIN_KEY") || "", got = req.headers.get("x-admin-key") || ""
@@ -59,7 +60,7 @@ async function state(req: Request) {
 async function clientForLink(link: string | null) {
   if (!link || !/^[A-Za-z0-9_-]{16,64}$/.test(link)) return null
   const s = store()
-  const id = await s.get(`cshare/${link}`)
+  const id = await s.get(`cshare/${link}`, { type: "text" })
   if (!id || !SAFE.test(id)) return null
   const c = await s.get(`client/${id}`, { type: "json" }) as Client | null
   return c && c.share === link ? c : null
@@ -67,7 +68,7 @@ async function clientForLink(link: string | null) {
 async function makeClient(name: string) {
   const s = store()
   let cid = slug(name), n = 2
-  while (await s.get(`client/${cid}`)) cid = `${slug(name)}-${n++}`
+  while (await s.get(`client/${cid}`, { type: "text" })) cid = `${slug(name)}-${n++}`
   const client: Client = { id: cid, name, share: newLink(), createdAt: new Date().toISOString() }
   await s.set(`cshare/${client.share}`, cid)
   await s.setJSON(`client/${cid}`, client)
@@ -78,7 +79,7 @@ const slug = (t: string) => t.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]
 async function episodeForLink(link: string | null) {
   if (!link || !/^[A-Za-z0-9_-]{16,64}$/.test(link)) return null
   const s = store()
-  const id = await s.get(`share/${link}`)
+  const id = await s.get(`share/${link}`, { type: "text" })
   if (!id || !SAFE.test(id)) return null
   const ep = await s.get(`ep/${id}`, { type: "json" }) as { id: string; share?: string } | null
   return ep && ep.share === link ? ep : null
@@ -105,7 +106,7 @@ async function media(req: Request, id: string) {
   }
   const headers: Record<string, string> = {
     "content-type": meta.type, "accept-ranges": "bytes", "content-length": String(end - start + 1),
-    "cache-control": "private, max-age=31536000, immutable",
+    "cache-control": "private, max-age=31536000, immutable", "x-content-type-options": "nosniff",
   }
   if (status === 206) headers["content-range"] = `bytes ${start}-${end}/${size}`
   const dl = new URL(req.url).searchParams.get("download")
@@ -138,7 +139,16 @@ export default async (req: Request, context: Context) => {
     if (!isAdmin(req)) return json({ error: "That admin key isn't right." }, 403)
     if (what === "admin" && req.method === "GET") return json({ ok: true })
     if (what === "file" && id && SAFE.test(id) && req.method === "PUT") {
-      if (sub === "meta") { await s.setJSON(`file/${id}/meta`, await req.json()); return json({ ok: true }) }
+      if (sub === "meta") {
+        // only what the desk serves, so a stored file can never come back as a web page
+        const meta = await req.json().catch(() => null) as { type?: unknown; size?: unknown; parts?: unknown } | null
+        const parts = Array.isArray(meta?.parts) ? meta.parts : []
+        if (!meta || typeof meta.type !== "string" || !TYPES.has(meta.type) || !parts.length || parts.length > 1000
+            || !parts.every(n => Number.isInteger(n) && n > 0) || parts.reduce((a: number, b: number) => a + b, 0) !== meta.size)
+          return json({ error: "That file's details aren't right." }, 400)
+        await s.setJSON(`file/${id}/meta`, { type: meta.type, size: meta.size, parts })
+        return json({ ok: true })
+      }
       if (sub === "part" && /^\d{1,3}$/.test(n || "")) { await s.set(`file/${id}/${+n}`, await req.arrayBuffer()); return json({ ok: true }) }
     }
     if (what === "client") {
@@ -176,7 +186,7 @@ export default async (req: Request, context: Context) => {
         const old = await s.get(`ep/${id}`, { type: "json" }) as Episode | null
         if (!old) return json({ error: "not found" }, 404)
         const client = String((await req.json().catch(() => ({})))?.client || "")
-        if (client && !(SAFE.test(client) && await s.get(`client/${client}`))) return json({ error: "That client isn't on the desk." }, 400)
+        if (client && !(SAFE.test(client) && await s.get(`client/${client}`, { type: "text" }))) return json({ error: "That client isn't on the desk." }, 400)
         await s.setJSON(`ep/${id}`, { ...old, client: client || undefined })
         return json({ ok: true })
       }
@@ -191,7 +201,8 @@ export default async (req: Request, context: Context) => {
       }
       if (req.method === "PUT") {
         const doc = await req.json().catch(() => null)
-        if (!doc || !Array.isArray(doc.posts)) return json({ error: "That episode has no posts in it." }, 400)
+        if (!doc || typeof doc !== "object" || !Array.isArray(doc.posts)) return json({ error: "That episode has no posts in it." }, 400)
+        if (typeof doc.title !== "string" || !doc.title.trim()) return json({ error: "That episode has no name." }, 400)
         const old = await s.get(`ep/${id}`, { type: "json" }) as Episode | null
         // never let one client's episode replace another's that happens to share the id
         if (old && old.title && doc.title && old.title !== doc.title)
@@ -199,7 +210,7 @@ export default async (req: Request, context: Context) => {
         const share = old?.share || newLink()  // adding an episode again keeps its link
         await s.set(`share/${share}`, id)
         // whose episode it is: as chosen, else as before, else the client named after the brand kit (made if new)
-        let client = doc.client && SAFE.test(String(doc.client)) && await s.get(`client/${doc.client}`) ? String(doc.client) : old?.client
+        let client = doc.client && SAFE.test(String(doc.client)) && await s.get(`client/${doc.client}`, { type: "text" }) ? String(doc.client) : old?.client
         if (!client && typeof doc.clientName === "string" && doc.clientName.trim()) {
           const name = doc.clientName.trim().slice(0, 80)
           const found = (await all<Client>("client/")).find(c => c.name.toLowerCase() === name.toLowerCase())
