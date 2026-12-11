@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Posting Desk</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#17161c">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@600;700;800&family=Inter:wght@400;500;600&display=swap">
+<style>
+/* A private library per client: pick an episode, then each clip's video (one per shape), cover and captions.
+   Always the dark ink look with a green accent, with no client branding. */
+:root {
+  --bg: #17161c; --panel: #201f27; --panel-2: #26252e; --line: #33323c; --fg: #f3f2ee; --dim: #a8a6b0;
+  --accent: #5fcf95; --accent-fg: #17161c; --ok: #5fcf95; --warn: #f0a15e; --focus: #8fb4f5;
+  --display: "Manrope", "Inter", system-ui, sans-serif; --body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg) linear-gradient(180deg, #1e1d25 0, var(--bg) 420px) no-repeat; color: var(--fg); font: 15px/1.5 var(--body); min-height: 100vh; }
+[hidden] { display: none !important; }
+.wrap { max-width: 1080px; margin: 0 auto; padding-left: max(18px, env(safe-area-inset-left, 0px)); padding-right: max(18px, env(safe-area-inset-right, 0px)); }
+h1 { font: 800 19px/1.2 var(--display); margin: 0; letter-spacing: -.01em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+h2 { font: 800 24px/1.2 var(--display); margin: 0; letter-spacing: -.01em; }
+h3 { font: 700 17px/1.3 var(--display); margin: 0; }
+.panel h2 { font-size: 16px; }
+/* the bar: whose library it is; the episodes sit just under it */
+.bar { position: sticky; top: 0; z-index: 5; background: rgba(23, 22, 28, .9); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); padding-top: env(safe-area-inset-top, 0px); }
+.bar .wrap { display: flex; gap: 10px; align-items: center; padding-block: 14px; }
+.tabs { display: flex; gap: 8px; overflow-x: auto; padding-block: 0 14px; scrollbar-width: none; }
+.tabs:empty { display: none; }
+.tab { flex: none; border-radius: 99px; padding: 7px 14px; }
+.tab[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 600; }
+.tab .n { opacity: .6; font-variant-numeric: tabular-nums; }
+select, button, .btn { font: 500 13px/1.2 var(--body); color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+button:hover, .btn:hover, select:hover { border-color: var(--dim); }
+button.ghost { background: transparent; border-color: transparent; color: var(--dim); }
+button.ghost:hover, button.ghost[aria-expanded="true"] { color: var(--fg); background: var(--panel); border-color: var(--line); }
+button:focus-visible, .btn:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.primary { background: var(--accent) !important; color: var(--accent-fg) !important; border-color: var(--accent) !important; font-weight: 600; }
+.done-msg { border-color: var(--ok) !important; color: var(--ok) !important; background: var(--panel) !important; }
+button:disabled { opacity: .5; cursor: default; }
+.spacer { flex: 1; }
+input[type="text"], input[type="password"] { font: 15px var(--body); color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; flex: 1 1 200px; max-width: 320px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.between { justify-content: space-between; }
+main { padding-block: 28px 72px; display: flex; flex-direction: column; gap: 20px; }
+#list { display: flex; flex-direction: column; gap: 24px; }
+.ep-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+/* a clip: a big preview with its downloads, beside each platform's caption */
+.clip { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 24px; display: grid; grid-template-columns: 280px 1fr; gap: 32px; align-items: start; }
+.pv { display: flex; flex-direction: column; gap: 12px; }
+.pv video { width: 100%; aspect-ratio: 9 / 16; background: #000; border-radius: 12px; object-fit: contain; display: block; }
+.pv[data-shape="square"] video { aspect-ratio: 1; }
+.pv[data-shape="landscape"] video { aspect-ratio: 16 / 9; }
+.pv .missing { aspect-ratio: 9 / 16; display: grid; place-items: center; text-align: center; padding: 20px; border: 1px dashed var(--line); border-radius: 12px; color: var(--warn); font-size: 13px; }
+.seg { display: inline-flex; align-self: flex-start; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--bg); }
+.seg button { border: 0; border-radius: 0; background: transparent; padding: 7px 14px; }
+.seg button[aria-pressed="true"] { background: var(--panel-2); color: var(--fg); font-weight: 600; box-shadow: inset 0 -2px 0 var(--accent); }
+.dl { display: flex; gap: 8px; }
+.dl .primary { flex: 1; justify-content: center; padding-block: 10px; }
+.info { min-width: 0; }
+.clip-head { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+.num { font: 700 12px/1 var(--display); letter-spacing: .07em; text-transform: uppercase; color: var(--dim); }
+.pl { display: flex; flex-direction: column; gap: 8px; padding: 18px 0; border-top: 1px solid var(--line); }
+.pl:last-child { padding-bottom: 0; }
+.pl-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pname { font: 700 15px/1.2 var(--display); }
+.shape { font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--dim); background: transparent; border: 1px solid var(--line); border-radius: 99px; padding: 2px 8px; }
+.shape:hover, .shape.on { color: var(--fg); border-color: var(--dim); }
+.cap { font-size: 14px; line-height: 1.6; color: var(--dim); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.8em; overflow: hidden; max-width: 72ch; }
+.cap.open { max-height: none; }
+.yt { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.more { background: none; border: 0; padding: 0; color: var(--accent); font-size: 12px; align-self: flex-start; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 22px 24px; display: flex; flex-direction: column; gap: 12px; }
+.panel p { margin: 0; color: var(--dim); max-width: 70ch; }
+.panel h3 { font-size: 14px; margin-top: 8px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+.eps { display: flex; flex-direction: column; }
+.eprow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid var(--line); }
+.eprow .name { flex: 1 1 220px; min-width: 0; }
+.eprow label { display: inline-flex; gap: 6px; align-items: center; }
+.progress { height: 6px; background: var(--panel-2); border-radius: 99px; overflow: hidden; }
+.progress i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+.note { font-size: 13px; color: var(--dim); }
+.note.err { color: var(--warn); }
+.help ol { margin: 0; padding-left: 20px; color: var(--dim); max-width: 70ch; }
+.help li { margin: 6px 0; }
+.empty { text-align: center; padding: 64px 16px; color: var(--dim); }
+.empty b { display: block; font: 700 18px/1.3 var(--display); color: var(--fg); margin-bottom: 6px; }
+/* motion and states: quick and quiet */
+button, .btn, select, .tab, .shape { transition: background-color .15s, border-color .15s, color .15s, transform .1s; }
+button:active:not(:disabled), .btn:active { transform: translateY(1px); }
+.primary:hover { filter: brightness(1.07); }
+.clip { transition: border-color .2s; }
+.clip:hover { border-color: #44434e; }
+#list.in > * { animation: rise .28s ease-out both; }
+#list.in > *:nth-child(2) { animation-delay: .03s; } #list.in > *:nth-child(3) { animation-delay: .06s; } #list.in > *:nth-child(n+4) { animation-delay: .09s; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.skel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 24px; display: grid; grid-template-columns: 280px 1fr; gap: 32px; }
+.skel i { display: block; border-radius: 12px; background: linear-gradient(90deg, var(--panel-2), #2d2c36, var(--panel-2)); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+.skel i:first-child { aspect-ratio: 9 / 16; } .skel i:last-child { height: 160px; }
+@keyframes shimmer { to { background-position: -200% 0; } }
+.notice { font-size: 13px; color: var(--warn); background: #3a2616; border-radius: 10px; padding: 10px 14px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.tabs { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 32px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 32px), transparent); padding-right: 32px; }
+.tab:hover:not([aria-pressed="true"]) { background: var(--panel-2); }
+.renaming input { max-width: 260px; }
+@media (min-width: 761px) and (max-width: 1000px) {
+  .clip, .skel { grid-template-columns: 230px 1fr; gap: 24px; padding: 20px; }
+}
+@media (max-width: 760px) {
+  .skel { grid-template-columns: 1fr; } .skel i:first-child { max-width: 260px; width: 100%; margin: 0 auto; }
+  main { padding-block: 20px 56px; }
+  h2 { font-size: 20px; }
+  .clip { grid-template-columns: 1fr; padding: 16px; gap: 18px; border-radius: 14px; }
+  .pv { max-width: 260px; width: 100%; margin: 0 auto; }
+  .pv .seg { align-self: center; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
+</style>
+</head>
+<body>
+<div class="bar">
+  <div class="wrap">
+    <h1 id="h1">Posting Desk</h1>
+    <select id="view" aria-label="Whose library" hidden></select>
+    <span class="spacer"></span>
+    <button id="help-btn" class="ghost" hidden>How to use</button>
+    <button id="admin-toggle" class="ghost">Manage</button>
+  </div>
+  <nav class="wrap tabs" id="eps-nav" aria-label="Episodes"></nav>
+</div>
+
+<main class="wrap" id="main">
+  <section class="help panel" id="help" hidden>
+    <div class="row between"><h2>How to use</h2><button id="help-close" class="ghost">Close</button></div>
+    <ol>
+      <li>Pick an episode at the top. Each clip has a video for each shape: <b>Portrait</b> for TikTok, Instagram and YouTube Shorts, <b>Square</b> for LinkedIn.</li>
+      <li>Press <b>Download video</b> (and <b>Cover</b> if the platform lets you choose one).</li>
+      <li>Press <b>Copy caption</b> for the platform, then paste it into Buffer or the platform's own app. YouTube also has <b>Copy title</b>.</li>
+      <li>Keep this link to yourself: anyone who has it can see and download these clips.</li>
+    </ol>
+  </section>
+
+  <section class="panel" id="key-panel" hidden>
+    <h2>Manage</h2>
+    <p>Enter the admin key to add clients and episodes. Clients don't need it.</p>
+    <form class="row" id="key-form"><input type="password" id="key" autocomplete="current-password" placeholder="Admin key"><button class="primary" type="submit">Unlock</button></form>
+    <div class="note" id="key-note"></div>
+  </section>
+
+  <section class="panel" id="admin" hidden>
+    <div class="row between"><h2>Manage</h2><button id="lock" class="ghost">Lock</button></div>
+    <p>Each client has one private link to all of their episodes, and sees nothing of anyone else's. Send it to them, or link to it from their website.</p>
+    <h3>Clients</h3>
+    <div class="eps" id="clients"></div>
+    <form class="row" id="client-form"><input type="text" id="client-name" placeholder="New client, e.g. UDOKK"><button type="submit">Add client</button><span class="note err" id="client-note"></span></form>
+    <h3>Add an episode</h3>
+    <div class="row">
+      <input type="file" id="zip" accept=".zip,application/zip" hidden>
+      <label class="note">For <select id="add-client"></select></label>
+      <button class="primary" id="add">Choose an episode zip</button>
+      <span class="note">From Ready to post. Adding the same episode again replaces it.</span>
+    </div>
+    <div id="up" hidden><div class="progress"><i id="bar"></i></div><div class="note" id="upnote"></div></div>
+    <h3>Episodes</h3>
+    <div class="eps" id="eps"></div>
+  </section>
+
+  <div class="notice" id="notice" role="status" hidden></div>
+  <div id="list"></div>
+  <div class="sr" id="live" aria-live="polite"></div>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
