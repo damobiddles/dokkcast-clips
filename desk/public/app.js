@@ -1,9 +1,8 @@
-// Posting Desk: the posts of one episode (opened by its private link ?e=...), with shared "Posted" ticks.
-// With the admin key it shows every episode and lets you add, remove and share them. Data comes from /api (Netlify Blobs).
+// Posting Desk: a private library of each client's clips, captions and covers, to download and post anywhere.
+// A client's link (?c=...) shows that client's episodes and nothing of anyone else's; the server does the filtering.
+// The older per-episode links (?e=...) still open their one episode. With the admin key: every client, episode and upload.
 const NAMES = { tiktok: "TikTok", instagram: "Instagram", youtube: "YouTube Shorts", linkedin: "LinkedIn" };
 const ORDER = ["tiktok", "instagram", "youtube", "linkedin"];
-const UPLOAD = { tiktok: "https://www.tiktok.com/tiktokstudio/upload", instagram: "https://business.facebook.com/latest/composer",
-                 youtube: "https://studio.youtube.com", linkedin: "https://www.linkedin.com/feed/?shareActive=true" };
 const MAX = 19900000;            // a file is streamed back whole, and the server streams at most 20 MB
 const PART = 3 * 1024 * 1024;    // upload size per request (the server takes up to about 4.5 MB)
 const $ = id => document.getElementById(id);
@@ -12,170 +11,148 @@ const local = {
   get(k) { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } },
   set(k, v) { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch (e) {} },
 };
-const LINK = (new URLSearchParams(location.search).get("e") || "").replace(/[^A-Za-z0-9_-]/g, "");
-const linkFor = share => location.origin + "/?e=" + encodeURIComponent(share);
-const S = { episodes: [], ticks: {}, filter: local.get("desk.filter") === "done" ? "done" : "todo", ep: "", loaded: false, err: "",
-            name: local.get("desk.name"), key: local.get("desk.key"), busy: false };
+const q = new URLSearchParams(location.search);
+const clean = v => (v || "").replace(/[^A-Za-z0-9_-]/g, "");
+const CLIENT_LINK = clean(q.get("c")), EP_LINK = clean(q.get("e"));
+const LINKED = !!(CLIENT_LINK || EP_LINK);
+const clientUrl = share => location.origin + "/?c=" + encodeURIComponent(share);
+const S = { clients: [], episodes: [], client: null, admin: false, loaded: false, err: "", key: local.get("desk.key"), busy: false,
+            view: local.get("desk.view"), ep: "" };
 
 const media = id => "/media/" + encodeURIComponent(id);
 const slug = s => String(s).toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "episode";
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now()).replace(/[^a-zA-Z0-9]/g, "");
-const tickId = (ep, clip, pl) => `${ep}~${clip}~${pl}`;
-function todayIn(tz) {
-  try { return new Intl.DateTimeFormat("en-CA", { timeZone: tz || "Europe/London", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
-  catch (e) { return new Date().toISOString().slice(0, 10); }
-}
-const niceDay = d => new Date(d + "T12:00:00").toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
-const tzLabel = tz => !tz || tz === "Europe/London" ? "UK time" : tz.replace(/_/g, " ");
+const niceDate = iso => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }); };
+const byClip = (a, b) => (parseInt(a.clip) || 0) - (parseInt(b.clip) || 0) || String(a.clip).localeCompare(String(b.clip));
+const newest = (a, b) => String(b.addedAt || "").localeCompare(String(a.addedAt || ""));
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
-  if (S.key) headers["x-admin-key"] = S.key;
+  if (S.key && !LINKED) headers["x-admin-key"] = S.key;
   const res = await fetch(path, Object.assign({}, opts, { headers }));
   let body = null; try { body = await res.json(); } catch (e) {}
   if (!res.ok) { const err = new Error((body && body.error) || `The server said ${res.status}.`); err.status = res.status; throw err; }
   return body;
 }
+const send = (path, method, body) => api(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
 
 async function load() {
-  if (!LINK && !S.key) { S.episodes = []; S.ticks = {}; S.loaded = true; S.err = ""; render(); return; }
+  if (!LINKED && !S.key) { S.loaded = true; render(); return; }
   try {
-    const st = await api("/api/state" + (LINK ? "?e=" + encodeURIComponent(LINK) : ""));
-    S.all = st.episodes || [];
-    S.episodes = (LINK ? S.all.filter(e => !st.admin || e.share === LINK) : S.all).sort((a, b) => String(a.posts?.[0]?.when || "").localeCompare(String(b.posts?.[0]?.when || "")));
-    S.ticks = st.ticks || {};
+    const st = await api("/api/state" + (CLIENT_LINK ? "?c=" + CLIENT_LINK : EP_LINK ? "?e=" + EP_LINK : ""));
+    S.admin = !!st.admin && !LINKED;
+    S.client = st.client || null;
+    S.clients = (st.clients || []).sort((a, b) => a.name.localeCompare(b.name));
+    S.episodes = (st.episodes || []).sort(newest);
     S.err = "";
   } catch (e) {
-    S.err = e.status === 404 ? "This link doesn't open an episode any more. Ask whoever sent it for a new one."
-          : e.status === 403 ? "The admin key isn't right any more. Press Lock, then unlock again."
-          : "The posts couldn't load. Check your connection and reload.";
+    S.err = e.status === 404 ? "This link doesn't open anything any more. Ask whoever sent it for a new one."
+          : e.status === 403 ? "The admin key isn't right any more. Lock, then unlock again."
+          : "The clips couldn't load. Check your connection and reload.";
     if (e.status === 404) S.episodes = [];
   }
   S.loaded = true;
   if (!S.busy) { render(); renderAdmin(); }
 }
 
-// ---------- the list
-function allPosts() {
-  const out = [];
-  for (const e of S.episodes) for (const p of e.posts || []) {
-    const pls = ORDER.filter(pl => p.platforms && p.platforms[pl]);
-    const done = pls.filter(pl => S.ticks[tickId(e.id, p.clip, pl)]);
-    const day = String(p.when).slice(0, 10), today = todayIn(e.tz);
-    const state = pls.length && done.length === pls.length ? "done" : day < today ? "overdue" : day === today ? "today" : "later";
-    out.push({ e, p, pls, done, day, state });
-  }
-  return out.sort((a, b) => String(a.p.when).localeCompare(String(b.p.when)) || a.e.title.localeCompare(b.e.title));
+// ---------- the library
+function libraryEpisodes() {
+  if (!S.admin) return S.episodes;
+  if (S.view === "none") return S.episodes.filter(e => !e.client || !S.clients.some(c => c.id === e.client));
+  return S.episodes.filter(e => e.client === S.view);
 }
 
 function render() {
-  const one = LINK && S.episodes.length === 1 ? S.episodes[0] : null;
-  $("h1").textContent = one ? one.title : "Posting Desk";
-  document.title = one ? one.title + " · Posting Desk" : "Posting Desk";
-  $("f-ep").hidden = !!LINK || !S.key;
-  $("admin-toggle").hidden = !!LINK && !S.key;
-  if (!LINK && !S.key) {
-    $("stats").innerHTML = ""; $("help").hidden = true;
-    $("f-todo").parentElement.hidden = true;
-    $("me-btn").hidden = true;
+  $("admin-toggle").hidden = LINKED;
+  $("view").hidden = !S.admin;
+  if (!LINKED && !S.key) {
+    $("h1").textContent = "Posting Desk"; $("eps-nav").innerHTML = ""; $("help-btn").hidden = true;
     $("list").dataset.sig = "";
-    $("list").innerHTML = `<div class="empty"><b>Open the link you were sent</b>Each episode has its own link. Ask whoever sent you here for it.</div>`;
+    $("list").innerHTML = `<div class="empty"><b>Open the link you were sent</b>Each client has their own private link. Ask whoever sent you here for it.</div>`;
     return;
   }
-  $("help").hidden = false; $("me-btn").hidden = false; $("f-todo").parentElement.hidden = false;
-  const posts = allPosts();
-  const todo = posts.filter(x => x.state !== "done");
-  const over = todo.filter(x => x.state === "overdue").length, today = todo.filter(x => x.state === "today").length;
-  $("stats").innerHTML = !S.loaded ? `<span class="chip">Loading the posts…</span>` : [
-    over ? `<span class="chip warn">${over} overdue</span>` : "",
-    `<span class="chip today">${today} to post today</span>`,
-    `<span class="chip">${todo.length - over - today} coming up</span>`,
-    `<span class="chip ok">${posts.length - todo.length} posted</span>`,
-    S.err ? `<span class="chip warn">${esc(S.err)}</span>` : "",
-  ].join("");
-  $("me-btn").textContent = S.name ? `Posting as ${S.name}` : "Your name";
+  $("help-btn").hidden = false;
+  if (S.admin) {  // whose library the admin is looking at
+    if (!S.view || (S.view !== "none" && !S.clients.some(c => c.id === S.view))) S.view = S.clients[0] ? S.clients[0].id : "none";
+    const loose = S.episodes.filter(e => !e.client || !S.clients.some(c => c.id === e.client)).length;
+    $("view").innerHTML = S.clients.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("") +
+      (loose || !S.clients.length ? `<option value="none">No client yet (${loose})</option>` : "");
+    $("view").value = S.view;
+  }
+  const title = S.client ? S.client.name : S.admin ? "Posting Desk" : (S.episodes[0] || {}).title || "Posting Desk";
+  $("h1").textContent = title;
+  document.title = title === "Posting Desk" ? title : title + " · Posting Desk";
 
-  const sel = $("f-ep"), cur = S.ep;
-  sel.innerHTML = `<option value="">All episodes</option>` + S.episodes.map(e => `<option value="${esc(e.id)}">${esc(e.title)}</option>`).join("");
-  sel.value = S.episodes.some(e => e.id === cur) ? cur : "";
-  for (const f of ["todo", "done"]) $("f-" + f).setAttribute("aria-pressed", String(S.filter === f));
-
-  let shown = posts.filter(x => !S.ep || x.e.id === S.ep);
-  if (S.filter === "todo") shown = shown.filter(x => x.state !== "done");
-  if (S.filter === "done") shown = shown.filter(x => x.state === "done").reverse();
+  const eps = libraryEpisodes();
+  if (!eps.some(e => e.id === S.ep)) S.ep = eps[0] ? eps[0].id : "";
+  const nav = $("eps-nav");
+  nav.innerHTML = eps.length > 1 ? eps.map(e => `<button class="tab" data-ep="${esc(e.id)}" aria-pressed="${e.id === S.ep}">${esc(e.title)}
+      <span class="n">${(e.posts || []).length}</span></button>`).join("") : "";
+  nav.querySelectorAll("[data-ep]").forEach(b => b.onclick = () => { S.ep = b.dataset.ep; render(); window.scrollTo({ top: 0 }); });
 
   const list = $("list");
-  if (!S.loaded) { list.innerHTML = `<div class="empty"><b>Loading the posts</b>This takes a moment.</div>`; return; }
-  if (!S.episodes.length) {
+  if (!S.loaded) { list.innerHTML = `<div class="empty"><b>Loading the clips</b>This takes a moment.</div>`; return; }
+  if (S.err) { list.dataset.sig = ""; list.innerHTML = `<div class="empty"><b>Something's not right</b>${esc(S.err)}</div>`; return; }
+  if (!eps.length) {
     list.dataset.sig = "";
-    list.innerHTML = LINK ? `<div class="empty"><b>This link doesn't open an episode</b>It may have been replaced. Ask whoever sent it for a new one.</div>`
-                          : `<div class="empty"><b>No episodes yet</b>Add an episode zip under Manage episodes.</div>`;
+    list.innerHTML = S.admin ? `<div class="empty"><b>Nothing here yet</b>Add an episode zip under Manage, or move an episode to this client.</div>`
+                             : `<div class="empty"><b>No clips yet</b>New episodes appear here as soon as they're added.</div>`;
     return;
   }
-  if (!shown.length) {
-    list.innerHTML = `<div class="empty"><b>${S.filter === "todo" ? "Everything's posted" : "Nothing posted yet"}</b>${S.filter === "todo" ? "New clips appear here when the next episode is added." : "Ticked posts show up here."}</div>`;
-    return;
-  }
+  const ep = eps.find(e => e.id === S.ep);
   // keep a playing video playing: only rebuild when something visible changed
-  const sig = JSON.stringify([S.filter, S.ep, shown.map(x => [x.e.id, x.p.clip, x.p.when, x.e.addedAt, x.pls.map(pl => S.ticks[tickId(x.e.id, x.p.clip, pl)] || 0)])]);
+  const sig = JSON.stringify([ep.id, ep.addedAt, (ep.posts || []).length]);
   if (sig === list.dataset.sig) return;
   list.dataset.sig = sig;
-  const frag = document.createDocumentFragment();
-  let lastDay = "";
-  for (const x of shown) {
-    if (x.day !== lastDay) {
-      const h = document.createElement("div"); h.className = "day";
-      h.textContent = (x.day === todayIn(x.e.tz) ? "Today, " : "") + niceDay(x.day);
-      frag.appendChild(h); lastDay = x.day;
-    }
-    frag.appendChild(postCard(x));
-  }
-  list.replaceChildren(frag);
+  const head = document.createElement("div"); head.className = "ep-head";
+  head.innerHTML = `<h2>${esc(ep.title)}</h2><span class="note">${(ep.posts || []).length} clip${(ep.posts || []).length === 1 ? "" : "s"}${ep.addedAt ? " · added " + esc(niceDate(ep.addedAt)) : ""}</span>`;
+  list.replaceChildren(head, ...[...(ep.posts || [])].sort(byClip).map(p => clipCard(ep, p)));
 }
 
-function postCard({ e, p, pls, done, state }) {
+function clipCard(e, p) {
+  const pls = ORDER.filter(pl => p.platforms && p.platforms[pl]);
   const d = document.createElement("article");
-  d.className = "post is-" + state;
-  const label = { overdue: "Overdue", today: "Today", done: "Posted", later: "Coming up" }[state];
-  d.innerHTML = `<div class="post-head">
-      <span class="when">${esc(String(p.when).slice(11, 16))}</span>
-      <span class="state ${state}">${label}</span>
-      <span class="title"><b>Clip ${esc(p.clip)}: ${esc(p.title || "")}</b><br><span class="ep">${LINK ? "" : esc(e.title) + " · "}${esc(tzLabel(e.tz))} · ${done.length} of ${pls.length} platforms done</span></span>
-    </div><div class="tiles"></div>`;
-  const tiles = d.querySelector(".tiles");
-  for (const pl of pls) tiles.appendChild(tile(e, p, pl));
+  d.className = "clip";
+  d.innerHTML = `<div class="pv"></div><div class="info"><div class="clip-head"><span class="num">Clip ${esc(p.clip)}</span><h3>${esc(p.title || "")}</h3></div><div class="pls"></div></div>`;
+  // one preview and download per shape: TikTok, Instagram and YouTube share the portrait clip
+  const shapes = [...new Set(pls.map(pl => p.platforms[pl].shape || pl))];
+  const pv = d.querySelector(".pv"), rows = d.querySelector(".pls");
+  const name = sh => `${e.title} clip ${p.clip} ${sh}`.replace(/[\\/:*?"<>|]+/g, " ");
+  const showShape = sh => {
+    const pl = pls.find(k => (p.platforms[k].shape || k) === sh && p.platforms[k].video) || pls.find(k => (p.platforms[k].shape || k) === sh);
+    const x = p.platforms[pl];
+    pv.dataset.shape = sh;
+    pv.innerHTML = (x.video ? `<video controls preload="none" playsinline src="${media(x.video)}"${x.cover ? ` poster="${media(x.cover)}"` : ""}></video>`
+        : `<div class="missing">${esc(x.missing || "This video isn't on the desk.")}</div>`) +
+      (shapes.length > 1 ? `<div class="seg" role="group" aria-label="Shape">${shapes.map(s => `<button data-shape="${esc(s)}" aria-pressed="${s === sh}">${esc(s[0].toUpperCase() + s.slice(1))}</button>`).join("")}</div>` : "") +
+      `<div class="dl">${x.video ? `<a class="btn primary" href="${media(x.video)}?download=${encodeURIComponent(name(sh) + ".mp4")}" download>Download video</a>` : ""}
+        ${x.cover ? `<a class="btn" href="${media(x.cover)}?download=${encodeURIComponent(name(sh) + " cover.png")}" download>Cover</a>` : ""}</div>`;
+    pv.querySelectorAll("[data-shape]").forEach(b => b.onclick = () => showShape(b.dataset.shape));
+    rows.querySelectorAll(".shape").forEach(b => b.classList.toggle("on", b.dataset.shape === sh));
+  };
+  for (const pl of pls) rows.appendChild(platformRow(p, pl, showShape));
+  showShape(shapes[0]);
   return d;
 }
 
-function tile(e, p, pl) {
-  const x = p.platforms[pl], id = tickId(e.id, p.clip, pl), t = S.ticks[id];
+function platformRow(p, pl, showShape) {
+  const x = p.platforms[pl], sh = x.shape || pl;
   const r = document.createElement("div");
-  r.className = "tile" + (t ? " is-done" : "");
-  r.dataset.shape = x.shape || "";
-  const tid = "t-" + id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const base = `${String(p.when).slice(0, 10)} clip${p.clip}`;
-  const vname = `${base} ${x.shape || pl}.mp4`, cname = `${base} cover ${x.shape || pl}.png`;
-  const when = t && t.at ? new Date(t.at).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-  r.innerHTML = `<div class="tile-head"><span class="pname">${esc(NAMES[pl] || pl)}</span><span class="shape">${esc(x.shape || "")}</span>
-      <label class="tick" for="${tid}"><input type="checkbox" id="${tid}" ${t ? "checked" : ""}> Posted</label></div>
-    ${x.video ? `<video controls preload="none" playsinline src="${media(x.video)}"${x.cover ? ` poster="${media(x.cover)}"` : ""}></video>` : `<div class="missing">${esc(x.missing || "This video isn't on the desk. Post it from the episode zip.")}</div>`}
+  r.className = "pl";
+  r.innerHTML = `<div class="pl-head"><span class="pname">${esc(NAMES[pl] || pl)}</span>
+      ${x.shape ? `<button class="shape" data-shape="${esc(sh)}" title="Show the ${esc(sh)} video">${esc(x.shape)}</button>` : ""}
+      <span class="spacer"></span>
+      ${pl === "youtube" && x.title ? `<button class="c-title">Copy title</button>` : ""}
+      <button class="c-cap">Copy caption</button></div>
     ${pl === "youtube" && x.title ? `<div class="yt">${esc(x.title)}</div>` : ""}
     <div class="cap">${esc(x.caption || "")}</div>
-    <button class="more" hidden>Show all</button>
-    <div class="actions">
-      ${pl === "youtube" && x.title ? `<button class="c-title">Copy title</button>` : ""}
-      <button class="c-cap">Copy caption</button>
-      ${x.video ? `<a class="btn" href="${media(x.video)}?download=${encodeURIComponent(vname)}" download="${esc(vname)}">Save video</a>` : ""}
-      ${x.cover ? `<a class="btn" href="${media(x.cover)}?download=${encodeURIComponent(cname)}" download="${esc(cname)}">Save cover</a>` : ""}
-      <a class="btn" href="${esc(UPLOAD[pl] || "#")}" target="_blank" rel="noopener">Open ${esc(NAMES[pl] || pl)} ↗</a>
-    </div>
-    ${t ? `<div class="who">Posted by ${esc(t.name || "someone")}${when ? ", " + esc(when) : ""}</div>` : ""}`;
+    <button class="more" hidden>Show all</button>`;
   const cap = r.querySelector(".cap"), more = r.querySelector(".more");
   requestAnimationFrame(() => { if (cap.scrollHeight > cap.clientHeight + 2) more.hidden = false; });
   more.onclick = () => { cap.classList.toggle("open"); more.textContent = cap.classList.contains("open") ? "Show less" : "Show all"; };
   r.querySelector(".c-cap").onclick = ev => copy(ev.currentTarget, x.caption || "");
   const ct = r.querySelector(".c-title"); if (ct) ct.onclick = ev => copy(ev.currentTarget, x.title || "");
-  r.querySelector("input").onchange = ev => setTick(ev.currentTarget, e.id, p.clip, pl);
+  const sb = r.querySelector(".shape"); if (sb) sb.onclick = () => showShape(sh);
   return r;
 }
 
@@ -193,44 +170,20 @@ function flash(btn, msg, ms = 1400) {
   btn.textContent = msg; btn.classList.add("done-msg");
   clearTimeout(btn._t); btn._t = setTimeout(() => { btn.textContent = btn.dataset.label; btn.classList.remove("done-msg"); }, ms);
 }
-
-async function setTick(input, ep, clip, pl) {
-  const on = input.checked;
-  if (on && !S.name) { input.checked = false; S.pending = { ep, clip, pl }; showMe(true); return; }
-  input.disabled = true;
-  try {
-    await api("/api/tick", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ e: LINK, ep, clip, pl, name: S.name, done: on }) });
-    if (on) S.ticks[tickId(ep, clip, pl)] = { name: S.name, at: new Date().toISOString() };
-    else delete S.ticks[tickId(ep, clip, pl)];
-    render();
-  } catch (e) { input.checked = !on; S.err = "That tick didn't save. Try again."; render(); }
-  input.disabled = false;
+// a button that needs a second press within 4 seconds, for things that can't be undone
+function armed(btn, warn, label) {
+  if (btn.dataset.armed === "1") return true;
+  btn.dataset.armed = "1"; btn.textContent = warn;
+  setTimeout(() => { btn.dataset.armed = ""; btn.textContent = label; }, 4000);
+  return false;
 }
 
-// ---------- your name
-function showMe(force) {
-  const p = $("me-panel");
-  p.hidden = force ? false : !p.hidden;
-  if (!p.hidden) { $("me-name").value = S.name; $("me-name").focus(); p.scrollIntoView({ block: "nearest" }); }
-}
-$("me-btn").onclick = () => showMe(false);
-$("me-form").onsubmit = ev => {
-  ev.preventDefault();
-  S.name = $("me-name").value.trim().slice(0, 60); local.set("desk.name", S.name);
-  $("me-panel").hidden = true; render();
-  // finish the tick that asked for the name
-  const t = S.pending; S.pending = null;
-  if (t && S.name) {
-    const box = [...document.querySelectorAll(".tile input[type=checkbox]")].find(i => i.id === "t-" + tickId(t.ep, t.clip, t.pl).replace(/[^a-zA-Z0-9_-]/g, "_"));
-    if (box && !box.checked) { box.checked = true; setTick(box, t.ep, t.clip, t.pl); }
-  }
-};
-
-// ---------- admin: unlock, add and remove episodes
+// ---------- admin: unlock, clients, episodes
 $("admin-toggle").onclick = () => {
-  if (S.key) { $("admin").hidden = !$("admin").hidden; return; }
-  $("key-panel").hidden = !$("key-panel").hidden;
-  if (!$("key-panel").hidden) $("key").focus();
+  const panel = S.key ? $("admin") : $("key-panel");
+  panel.hidden = !panel.hidden;
+  $("admin-toggle").setAttribute("aria-expanded", String(!panel.hidden));
+  if (!S.key && !panel.hidden) $("key").focus();
 };
 $("key-form").onsubmit = async ev => {
   ev.preventDefault();
@@ -238,9 +191,16 @@ $("key-form").onsubmit = async ev => {
   try { await api("/api/admin"); local.set("desk.key", S.key); $("key-panel").hidden = true; $("admin").hidden = false; $("key").value = ""; $("key-note").textContent = ""; load(); }
   catch (e) { S.key = ""; $("key-note").textContent = e.status === 403 ? "That admin key isn't right." : e.message; $("key-note").className = "note err"; }
 };
-$("lock").onclick = () => { S.key = ""; local.set("desk.key", ""); $("admin").hidden = true; load(); };
+$("lock").onclick = () => { S.key = ""; S.admin = false; local.set("desk.key", ""); $("admin").hidden = true; load(); };
+$("view").onchange = ev => { S.view = ev.target.value; local.set("desk.view", S.view); render(); };
 $("add").onclick = () => $("zip").click();
 $("zip").onchange = ev => { const f = ev.target.files[0]; if (f) addZip(f); };
+$("client-form").onsubmit = async ev => {
+  ev.preventDefault();
+  const name = $("client-name").value.trim(); if (!name) return;
+  try { const r = await send("/api/client", "POST", { name }); $("client-name").value = ""; S.view = r.client.id; local.set("desk.view", S.view); load(); }
+  catch (e) { $("client-note").textContent = e.message; }
+};
 
 function readKit(html) {
   const m = html.match(/const D = (\{[\s\S]*?\});\s*\n\s*const NAMES/);
@@ -319,9 +279,10 @@ async function addZip(file) {
     }
     say("Saving the posts…");
     await api(`/api/episode/${epId}`, { method: "PUT", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title, episode: D.episode || title, tz: D.tz || "Europe/London", posts, files: Object.values(ids), addedAt: new Date().toISOString() }) });
+      body: JSON.stringify({ title, episode: D.episode || title, tz: D.tz || "Europe/London", posts, files: Object.values(ids), addedAt: new Date().toISOString(),
+              client: $("add-client").value || undefined }) });
     const bad = Object.keys(failed).length;
-    say(`${title} is on the desk: ${posts.length} posts${bad ? `. ${bad} file${bad > 1 ? "s" : ""} couldn't be uploaded, and their posts say so` : ""}. Send its link from the list below.`, !!bad);
+    say(`${title} is on the desk: ${posts.length} posts${bad ? `. ${bad} file${bad > 1 ? "s" : ""} couldn't be uploaded, and their posts say so` : ""}. It's in its client's library.`, !!bad);
   } catch (err) {
     say(err && err.message ? err.message : "That zip couldn't be read. Try again.", true);
   }
@@ -330,47 +291,60 @@ async function addZip(file) {
 }
 
 function renderAdmin() {
-  const box = $("eps"), eps = S.all || S.episodes;
-  if (!eps.length) { box.innerHTML = `<div class="note">No episodes on the desk yet.</div>`; return; }
-  box.replaceChildren(...eps.map(e => {
+  if (!S.admin) return;
+  const add = $("add-client"), was = add.value || S.view;
+  add.innerHTML = S.clients.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("") + `<option value="">No client yet</option>`;
+  add.value = S.clients.some(c => c.id === was) ? was : S.clients[0] ? S.clients[0].id : "";
+  const count = id => S.episodes.filter(e => e.client === id).length;
+  $("clients").innerHTML = S.clients.length ? "" : `<div class="note">No clients yet. Add one below, then add episodes to it.</div>`;
+  for (const c of S.clients) {
     const row = document.createElement("div"); row.className = "eprow";
-    const ps = e.posts || [], first = ps[0]?.when?.slice(0, 10), last = ps[ps.length - 1]?.when?.slice(0, 10);
-    row.innerHTML = `<span class="name"><b>${esc(e.title)}</b><br><span class="note">${ps.length} posts${first ? `, ${esc(first)} to ${esc(last)}` : ""}</span></span>
-      ${e.share ? `<button class="primary c-link">Copy link</button><a class="btn" href="${esc(linkFor(e.share))}" target="_blank" rel="noopener">Open ↗</a>` : ""}
-      <button class="n-link">New link</button><button class="rm">Remove</button>`;
-    const cl = row.querySelector(".c-link"); if (cl) cl.onclick = ev => copy(ev.currentTarget, linkFor(e.share));
-    row.querySelector(".n-link").onclick = ev => newLink(ev.currentTarget, e);
-    row.querySelector(".rm").onclick = ev => removeEpisode(ev.currentTarget, e);
+    row.innerHTML = `<span class="name"><b>${esc(c.name)}</b><br><span class="note">${count(c.id)} episode${count(c.id) === 1 ? "" : "s"}</span></span>
+      <button class="primary c-link">Copy link</button><a class="btn" href="${esc(clientUrl(c.share))}" target="_blank" rel="noopener">Open ↗</a>
+      <button class="ren">Rename</button><button class="n-link">New link</button><button class="rm">Remove</button>`;
+    row.querySelector(".c-link").onclick = ev => copy(ev.currentTarget, clientUrl(c.share));
+    row.querySelector(".ren").onclick = async () => {
+      const name = prompt("Client name", c.name); if (!name || name.trim() === c.name) return;
+      await send(`/api/client/${c.id}`, "PATCH", { name: name.trim() }).catch(e => alert(e.message)); load();
+    };
+    row.querySelector(".n-link").onclick = async ev => {
+      if (!armed(ev.currentTarget, "Old link stops working. Press again", "New link")) return;
+      ev.currentTarget.disabled = true;
+      await send(`/api/client/${c.id}/newlink`, "POST").catch(() => {}); load();
+    };
+    row.querySelector(".rm").onclick = async ev => {
+      const b = ev.currentTarget;
+      if (count(c.id)) { flash(b, "Move or remove its episodes first", 2500); return; }
+      if (!armed(b, "Press again to remove", "Remove")) return;
+      await send(`/api/client/${c.id}`, "DELETE").catch(e => flash(b, e.message, 2500)); load();
+    };
+    $("clients").appendChild(row);
+  }
+  const box = $("eps");
+  if (!S.episodes.length) { box.innerHTML = `<div class="note">No episodes on the desk yet.</div>`; return; }
+  box.replaceChildren(...S.episodes.map(e => {
+    const row = document.createElement("div"); row.className = "eprow";
+    const known = S.clients.some(c => c.id === e.client);
+    row.innerHTML = `<span class="name"><b>${esc(e.title)}</b><br><span class="note">${(e.posts || []).length} clip${(e.posts || []).length === 1 ? "" : "s"}${e.addedAt ? ", added " + esc(niceDate(e.addedAt)) : ""}</span></span>
+      <label class="note">Client <select class="mv" aria-label="Client for ${esc(e.title)}">${S.clients.map(c => `<option value="${esc(c.id)}" ${c.id === e.client ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+        <option value="" ${known ? "" : "selected"}>No client yet</option></select></label>
+      <button class="rm">Remove</button>`;
+    row.querySelector(".mv").onchange = async ev => { await send(`/api/episode/${e.id}`, "PATCH", { client: ev.target.value }).catch(er => alert(er.message)); load(); };
+    row.querySelector(".rm").onclick = async ev => {
+      const b = ev.currentTarget;
+      if (!armed(b, "Press again to remove", "Remove")) return;
+      b.disabled = true; b.textContent = "Removing…";
+      try { await api(`/api/episode/${e.id}`, { method: "DELETE" }); load(); }
+      catch (er) { b.disabled = false; b.textContent = "Couldn't remove it. Try again"; }
+    };
     return row;
   }));
 }
 
-async function newLink(btn, e) {
-  if (e.share && btn.dataset.armed !== "1") {
-    btn.dataset.armed = "1"; btn.textContent = "Old link stops working. Press again";
-    setTimeout(() => { btn.dataset.armed = ""; btn.textContent = "New link"; }, 4000);
-    return;
-  }
-  btn.disabled = true;
-  try { const r = await api(`/api/episode/${e.id}/newlink`, { method: "POST" }); e.share = r.share; renderAdmin(); }
-  catch (er) { btn.disabled = false; btn.textContent = "Couldn't make a link. Try again"; }
-}
-
-async function removeEpisode(btn, e) {
-  if (btn.dataset.armed !== "1") {
-    btn.dataset.armed = "1"; btn.textContent = "Press again to remove";
-    setTimeout(() => { btn.dataset.armed = ""; btn.textContent = "Remove"; }, 4000);
-    return;
-  }
-  btn.disabled = true; btn.textContent = "Removing…";
-  try { await api(`/api/episode/${e.id}`, { method: "DELETE" }); load(); }
-  catch (er) { btn.disabled = false; btn.textContent = "Couldn't remove it. Try again"; }
-}
-
-// ---------- filters and start
-for (const f of ["todo", "done"]) $("f-" + f).onclick = () => { S.filter = f; local.set("desk.filter", f); render(); };
-$("f-ep").onchange = ev => { S.ep = ev.target.value; render(); };
+// ---------- help and start
+$("help-btn").onclick = () => { const h = $("help"); h.hidden = !h.hidden; $("help-btn").setAttribute("aria-expanded", String(!h.hidden)); };
+$("help-close").onclick = () => { $("help").hidden = true; $("help-btn").setAttribute("aria-expanded", "false"); };
 render();
 load();
-setInterval(() => { if (!document.hidden) load(); }, 30000);
+setInterval(() => { if (!document.hidden && !S.busy) load(); }, 60000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
