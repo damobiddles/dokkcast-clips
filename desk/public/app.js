@@ -75,25 +75,27 @@ function render() {
   $("f-ep").hidden = !!LINK || !S.key;
   $("admin-toggle").hidden = !!LINK && !S.key;
   if (!LINK && !S.key) {
-    $("stats").innerHTML = ""; $("help").hidden = true;
+    $("stats").innerHTML = ""; $("help").hidden = true; $("help-btn").hidden = true;
     $("f-todo").parentElement.hidden = true;
     $("me-btn").hidden = true;
     $("list").dataset.sig = "";
     $("list").innerHTML = `<div class="empty"><b>Open the link you were sent</b>Each episode has its own link. Ask whoever sent you here for it.</div>`;
     return;
   }
-  $("help").hidden = false; $("me-btn").hidden = false; $("f-todo").parentElement.hidden = false;
+  $("help-btn").hidden = false; $("me-btn").hidden = false; $("f-todo").parentElement.hidden = false;
   const posts = allPosts();
   const todo = posts.filter(x => x.state !== "done");
   const over = todo.filter(x => x.state === "overdue").length, today = todo.filter(x => x.state === "today").length;
+  const jump = (n, state, cls, text) => n ? `<a class="chip ${cls}" href="#first-${state}" data-jump="${state}">${n} ${text}</a>` : "";
   $("stats").innerHTML = !S.loaded ? `<span class="chip">Loading the posts…</span>` : [
-    over ? `<span class="chip warn">${over} overdue</span>` : "",
-    `<span class="chip today">${today} to post today</span>`,
-    `<span class="chip">${todo.length - over - today} coming up</span>`,
-    `<span class="chip ok">${posts.length - todo.length} posted</span>`,
+    S.filter === "todo" ? jump(over, "overdue", "warn", "overdue") : "",
+    S.filter === "todo" ? (today ? jump(today, "today", "today", "to post today") : `<span class="chip">Nothing due today</span>`) : "",
+    S.filter === "todo" ? jump(todo.length - over - today, "later", "", "coming up") : "",
     S.err ? `<span class="chip warn">${esc(S.err)}</span>` : "",
   ].join("");
-  $("me-btn").textContent = S.name ? `Posting as ${S.name}` : "Your name";
+  $("n-todo").textContent = S.loaded ? todo.length : "";
+  $("n-done").textContent = S.loaded ? posts.length - todo.length : "";
+  $("me-btn").innerHTML = S.name ? `<span class="long">Posting as </span>${esc(S.name)}` : "Your name";
 
   const sel = $("f-ep"), cur = S.ep;
   sel.innerHTML = `<option value="">All episodes</option>` + S.episodes.map(e => `<option value="${esc(e.id)}">${esc(e.title)}</option>`).join("");
@@ -122,13 +124,16 @@ function render() {
   list.dataset.sig = sig;
   const frag = document.createDocumentFragment();
   let lastDay = "";
+  const firsts = new Set();
   for (const x of shown) {
     if (x.day !== lastDay) {
       const h = document.createElement("div"); h.className = "day";
       h.textContent = (x.day === todayIn(x.e.tz) ? "Today, " : "") + niceDay(x.day);
       frag.appendChild(h); lastDay = x.day;
     }
-    frag.appendChild(postCard(x));
+    const card = postCard(x);
+    if (!firsts.has(x.state)) { firsts.add(x.state); card.id = "first-" + x.state; }
+    frag.appendChild(card);
   }
   list.replaceChildren(frag);
 }
@@ -140,34 +145,50 @@ function postCard({ e, p, pls, done, state }) {
   d.innerHTML = `<div class="post-head">
       <span class="when">${esc(String(p.when).slice(11, 16))}</span>
       <span class="state ${state}">${label}</span>
-      <span class="title"><b>Clip ${esc(p.clip)}: ${esc(p.title || "")}</b><br><span class="ep">${LINK ? "" : esc(e.title) + " · "}${esc(tzLabel(e.tz))} · ${done.length} of ${pls.length} platforms done</span></span>
-    </div><div class="tiles"></div>`;
-  const tiles = d.querySelector(".tiles");
-  for (const pl of pls) tiles.appendChild(tile(e, p, pl));
+      <span class="title">Clip ${esc(p.clip)}: ${esc(p.title || "")}</span>
+      <span class="dots" title="${done.length} of ${pls.length} platforms done">${pls.map(pl => `<i class="${S.ticks[tickId(e.id, p.clip, pl)] ? "on" : ""}"></i>`).join("")} ${done.length} of ${pls.length} done</span>
+      ${LINK ? "" : `<span class="ep">${esc(e.title)} · ${esc(tzLabel(e.tz))}</span>`}
+    </div><div class="body"><div class="pv"></div><div class="pls"></div></div>`;
+  // one preview per shape, not one per platform: TikTok, Instagram and YouTube share the portrait clip
+  const shapes = [...new Set(pls.map(pl => p.platforms[pl].shape || pl))];
+  const pv = d.querySelector(".pv"), rows = d.querySelector(".pls");
+  const showShape = sh => {
+    const pl = pls.find(k => (p.platforms[k].shape || k) === sh && p.platforms[k].video) || pls.find(k => (p.platforms[k].shape || k) === sh);
+    const x = p.platforms[pl];
+    pv.dataset.shape = sh;
+    pv.innerHTML = (x.video ? `<video controls preload="none" playsinline src="${media(x.video)}"${x.cover ? ` poster="${media(x.cover)}"` : ""}></video>`
+        : `<div class="missing">${esc(x.missing || "This video isn't on the desk. Post it from the episode zip.")}</div>`) +
+      (shapes.length > 1 ? `<div class="seg" role="group" aria-label="Preview shape">${shapes.map(s => `<button data-shape="${esc(s)}" aria-pressed="${s === sh}">${esc(s[0].toUpperCase() + s.slice(1))}</button>`).join("")}</div>` : "");
+    pv.querySelectorAll("[data-shape]").forEach(b => b.onclick = () => showShape(b.dataset.shape));
+    rows.querySelectorAll(".shape").forEach(b => b.classList.toggle("on", b.dataset.shape === sh));
+  };
+  for (const pl of pls) rows.appendChild(platformRow(e, p, pl, showShape));
+  showShape(shapes[0]);
   return d;
 }
 
-function tile(e, p, pl) {
+function platformRow(e, p, pl, showShape) {
   const x = p.platforms[pl], id = tickId(e.id, p.clip, pl), t = S.ticks[id];
   const r = document.createElement("div");
-  r.className = "tile" + (t ? " is-done" : "");
-  r.dataset.shape = x.shape || "";
+  r.className = "pl" + (t ? " is-done" : "");
   const tid = "t-" + id.replace(/[^a-zA-Z0-9_-]/g, "_");
   const base = `${String(p.when).slice(0, 10)} clip${p.clip}`;
-  const vname = `${base} ${x.shape || pl}.mp4`, cname = `${base} cover ${x.shape || pl}.png`;
+  const sh = x.shape || pl;
+  const vname = `${base} ${sh}.mp4`, cname = `${base} cover ${sh}.png`;
   const when = t && t.at ? new Date(t.at).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-  r.innerHTML = `<div class="tile-head"><span class="pname">${esc(NAMES[pl] || pl)}</span><span class="shape">${esc(x.shape || "")}</span>
+  r.innerHTML = `<div class="pl-head"><span class="pname">${esc(NAMES[pl] || pl)}</span>
+      ${x.shape ? `<button class="shape" data-shape="${esc(sh)}" title="Show the ${esc(sh)} video">${esc(x.shape)}</button>` : ""}
       <label class="tick" for="${tid}"><input type="checkbox" id="${tid}" ${t ? "checked" : ""}> Posted</label></div>
-    ${x.video ? `<video controls preload="none" playsinline src="${media(x.video)}"${x.cover ? ` poster="${media(x.cover)}"` : ""}></video>` : `<div class="missing">${esc(x.missing || "This video isn't on the desk. Post it from the episode zip.")}</div>`}
     ${pl === "youtube" && x.title ? `<div class="yt">${esc(x.title)}</div>` : ""}
     <div class="cap">${esc(x.caption || "")}</div>
     <button class="more" hidden>Show all</button>
+    ${x.video ? "" : `<div class="missing">${esc(x.missing || "This video isn't on the desk. Post it from the episode zip.")}</div>`}
     <div class="actions">
       ${pl === "youtube" && x.title ? `<button class="c-title">Copy title</button>` : ""}
       <button class="c-cap">Copy caption</button>
       ${x.video ? `<a class="btn" href="${media(x.video)}?download=${encodeURIComponent(vname)}" download="${esc(vname)}">Save video</a>` : ""}
       ${x.cover ? `<a class="btn" href="${media(x.cover)}?download=${encodeURIComponent(cname)}" download="${esc(cname)}">Save cover</a>` : ""}
-      <a class="btn" href="${esc(UPLOAD[pl] || "#")}" target="_blank" rel="noopener">Open ${esc(NAMES[pl] || pl)} ↗</a>
+      <a class="btn open" href="${esc(UPLOAD[pl] || "#")}" target="_blank" rel="noopener">Open ${esc(NAMES[pl] || pl)} ↗</a>
     </div>
     ${t ? `<div class="who">Posted by ${esc(t.name || "someone")}${when ? ", " + esc(when) : ""}</div>` : ""}`;
   const cap = r.querySelector(".cap"), more = r.querySelector(".more");
@@ -175,6 +196,7 @@ function tile(e, p, pl) {
   more.onclick = () => { cap.classList.toggle("open"); more.textContent = cap.classList.contains("open") ? "Show less" : "Show all"; };
   r.querySelector(".c-cap").onclick = ev => copy(ev.currentTarget, x.caption || "");
   const ct = r.querySelector(".c-title"); if (ct) ct.onclick = ev => copy(ev.currentTarget, x.title || "");
+  const sb = r.querySelector(".shape"); if (sb) sb.onclick = () => showShape(sh);
   r.querySelector("input").onchange = ev => setTick(ev.currentTarget, e.id, p.clip, pl);
   return r;
 }
@@ -221,14 +243,14 @@ $("me-form").onsubmit = ev => {
   // finish the tick that asked for the name
   const t = S.pending; S.pending = null;
   if (t && S.name) {
-    const box = [...document.querySelectorAll(".tile input[type=checkbox]")].find(i => i.id === "t-" + tickId(t.ep, t.clip, t.pl).replace(/[^a-zA-Z0-9_-]/g, "_"));
+    const box = [...document.querySelectorAll(".pl input[type=checkbox]")].find(i => i.id === "t-" + tickId(t.ep, t.clip, t.pl).replace(/[^a-zA-Z0-9_-]/g, "_"));
     if (box && !box.checked) { box.checked = true; setTick(box, t.ep, t.clip, t.pl); }
   }
 };
 
 // ---------- admin: unlock, add and remove episodes
 $("admin-toggle").onclick = () => {
-  if (S.key) { $("admin").hidden = !$("admin").hidden; return; }
+  if (S.key) { $("admin").hidden = !$("admin").hidden; $("admin-toggle").setAttribute("aria-expanded", String(!$("admin").hidden)); return; }
   $("key-panel").hidden = !$("key-panel").hidden;
   if (!$("key-panel").hidden) $("key").focus();
 };
@@ -366,6 +388,20 @@ async function removeEpisode(btn, e) {
   try { await api(`/api/episode/${e.id}`, { method: "DELETE" }); load(); }
   catch (er) { btn.disabled = false; btn.textContent = "Couldn't remove it. Try again"; }
 }
+
+// ---------- how to post: open the first time on this device, then from the bar
+function showHelp(on) {
+  $("help").hidden = !on; $("help-btn").setAttribute("aria-expanded", String(on));
+  if (on) local.set("desk.helped", "1");
+}
+$("help-btn").onclick = () => showHelp($("help").hidden);
+$("help-close").onclick = () => showHelp(false);
+if (LINK && !local.get("desk.helped")) showHelp(true);
+$("stats").addEventListener("click", ev => {
+  const a = ev.target.closest("[data-jump]"); if (!a) return;
+  ev.preventDefault();
+  const el = $("first-" + a.dataset.jump); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+});
 
 // ---------- filters and start
 for (const f of ["todo", "done"]) $("f-" + f).onclick = () => { S.filter = f; local.set("desk.filter", f); render(); };
