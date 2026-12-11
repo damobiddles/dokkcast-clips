@@ -1,12 +1,19 @@
-// Posting Desk API: episodes, shared "Posted" ticks and the clip files, all in Netlify Blobs.
-//   GET    /api/state?e=<link>            one episode (a client's private link) and its ticks; everything for the admin
-//   POST   /api/tick                      {e (the link) or admin key, ep, clip, pl, name, done}
+// Posting Desk API: clients, their episodes and the clip files, all in Netlify Blobs.
+// Each client has one private link (?c=...) that shows its own episodes and nothing of any other client.
+//   GET    /api/state?c=<link>            one client's episodes (the client's private link)
+//   GET    /api/state?e=<link>            one episode (the older per-episode links keep working)
+//   GET    /api/state                     everything, for the admin
+//   POST   /api/client                    {name}: a new client with its own link            admin
+//   POST   /api/client/:id/newlink        a fresh client link (the old one stops working)   admin
+//   PATCH  /api/client/:id                {name}: rename                                    admin
+//   DELETE /api/client/:id                only once it has no episodes                      admin
+//   PATCH  /api/episode/:id               {client}: which client the episode belongs to     admin
 //   POST   /api/episode/:id/newlink       a fresh private link (the old one stops working)   admin
 //   GET    /api/admin                     checks the admin key (header x-admin-key)
 //   PUT    /api/file/:id/meta             {type, size, parts}      admin
 //   PUT    /api/file/:id/part/:n          raw bytes (< 4 MB)       admin
-//   PUT    /api/episode/:id               the episode's posts      admin
-//   DELETE /api/episode/:id               episode, its files, its ticks   admin
+//   PUT    /api/episode/:id               the episode's posts (+ client id, or clientName to file it by name)   admin
+//   DELETE /api/episode/:id               episode and its files   admin
 //   GET    /media/:id[?download=name]     a stored file, with Range support for video
 import { getStore } from "@netlify/blobs"
 import type { Config, Context } from "@netlify/functions"
@@ -21,32 +28,52 @@ const isAdmin = (req: Request) => {
   for (let i = 0; i < key.length; i++) diff |= key.charCodeAt(i) ^ got.charCodeAt(i)
   return diff === 0
 }
-// a tick is one key, so listing the ticks reads them all at once and two people can't overwrite each other
-const b64 = (s: string) => btoa(unescape(encodeURIComponent(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
-const unb64 = (s: string) => { try { return decodeURIComponent(escape(atob(s.replace(/-/g, "+").replace(/_/g, "/")))) } catch { return "" } }
+type Client = { id: string; name: string; share: string; createdAt?: string }
+type Episode = { id: string; title?: string; share?: string; client?: string; files?: string[] } & Record<string, unknown>
 
-async function ticksFor(prefix: string) {
+async function all<T>(prefix: string): Promise<T[]> {
   const s = store()
-  const t: Record<string, { name: string; at: string }> = {}
-  for (const b of (await s.list({ prefix })).blobs) {
-    const [ep, clip, pl, name, at] = b.key.slice(5).split("~")
-    t[`${ep}~${clip}~${pl}`] = { name: unb64(name), at: unb64(at) }
-  }
-  return t
+  const list = await s.list({ prefix })
+  return (await Promise.all(list.blobs.map(b => s.get(b.key, { type: "json" })))).filter(Boolean) as T[]
 }
+// what a client may see of an episode: never its links or the list of stored files
+const shown = (ep: Episode) => { const { share, files, client, ...rest } = ep; return rest }
 
 async function state(req: Request) {
-  const s = store()
   if (isAdmin(req)) {
-    const eps = await s.list({ prefix: "ep/" })
-    const episodes = (await Promise.all(eps.blobs.map(b => s.get(b.key, { type: "json" })))).filter(Boolean)
-    return json({ admin: true, episodes, ticks: await ticksFor("tick/") })
+    return json({ admin: true, clients: await all<Client>("client/"), episodes: await all<Episode>("ep/") })
   }
-  const ep = await episodeForLink(new URL(req.url).searchParams.get("e"))
+  const q = new URL(req.url).searchParams
+  if (q.get("c")) {
+    const client = await clientForLink(q.get("c"))
+    if (!client) return json({ error: "This link doesn't open anything any more. Ask whoever sent it for a new one." }, 404)
+    // filtered here on the server, so another client's episodes never reach the page
+    const episodes = (await all<Episode>("ep/")).filter(ep => ep.client === client.id).map(shown)
+    return json({ admin: false, client: { name: client.name }, episodes })
+  }
+  const ep = await episodeForLink(q.get("e"))
   if (!ep) return json({ error: "This link doesn't open an episode. Ask whoever sent it for a new one." }, 404)
-  const { share, files, ...shown } = ep as Record<string, unknown>
-  return json({ admin: false, episodes: [shown], ticks: await ticksFor(`tick/${ep.id}~`) })
+  return json({ admin: false, episodes: [shown(ep)] })
 }
+
+async function clientForLink(link: string | null) {
+  if (!link || !/^[A-Za-z0-9_-]{16,64}$/.test(link)) return null
+  const s = store()
+  const id = await s.get(`cshare/${link}`)
+  if (!id || !SAFE.test(id)) return null
+  const c = await s.get(`client/${id}`, { type: "json" }) as Client | null
+  return c && c.share === link ? c : null
+}
+async function makeClient(name: string) {
+  const s = store()
+  let cid = slug(name), n = 2
+  while (await s.get(`client/${cid}`)) cid = `${slug(name)}-${n++}`
+  const client: Client = { id: cid, name, share: newLink(), createdAt: new Date().toISOString() }
+  await s.set(`cshare/${client.share}`, cid)
+  await s.setJSON(`client/${cid}`, client)
+  return client
+}
+const slug = (t: string) => t.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50) || "client"
 
 async function episodeForLink(link: string | null) {
   if (!link || !/^[A-Za-z0-9_-]{16,64}$/.test(link)) return null
@@ -108,25 +135,51 @@ export default async (req: Request, context: Context) => {
     if (parts[0] === "media" && parts[1] && SAFE.test(parts[1]) && req.method === "GET") return await media(req, parts[1])
     const [, what, id, sub, n] = parts
     if (what === "state" && req.method === "GET") return await state(req)
-    if (what === "tick" && req.method === "POST") {
-      const body = await req.json().catch(() => null)
-      if (!body || typeof body !== "object") return json({ error: "bad tick" }, 400)
-      const { e, ep, clip, pl, name, done } = body
-      if (![ep, clip, pl].every(x => (typeof x === "string" || typeof x === "number") && SAFE.test(String(x)))) return json({ error: "bad tick" }, 400)
-      if (!isAdmin(req) && (await episodeForLink(e))?.id !== ep) return json({ error: "This link can't tick that post." }, 403)
-      const prefix = `tick/${ep}~${clip}~${pl}~`
-      const old = await s.list({ prefix })
-      await Promise.all(old.blobs.map(b => s.delete(b.key)))
-      if (done) await s.set(prefix + b64(String(name || "Someone").slice(0, 60)) + "~" + b64(new Date().toISOString()), "")
-      return json({ ok: true })
-    }
     if (!isAdmin(req)) return json({ error: "That admin key isn't right." }, 403)
     if (what === "admin" && req.method === "GET") return json({ ok: true })
     if (what === "file" && id && SAFE.test(id) && req.method === "PUT") {
       if (sub === "meta") { await s.setJSON(`file/${id}/meta`, await req.json()); return json({ ok: true }) }
       if (sub === "part" && /^\d{1,3}$/.test(n || "")) { await s.set(`file/${id}/${+n}`, await req.arrayBuffer()); return json({ ok: true }) }
     }
+    if (what === "client") {
+      if (!id && req.method === "POST") {
+        const name = String((await req.json().catch(() => ({})))?.name || "").trim().slice(0, 80)
+        if (!name) return json({ error: "Give the client a name." }, 400)
+        return json({ ok: true, client: await makeClient(name) })
+      }
+      if (!id || !SAFE.test(id)) return json({ error: "not found" }, 404)
+      const old = await s.get(`client/${id}`, { type: "json" }) as Client | null
+      if (!old) return json({ error: "That client isn't on the desk." }, 404)
+      if (sub === "newlink" && req.method === "POST") {
+        await s.delete(`cshare/${old.share}`)
+        const share = newLink()
+        await s.set(`cshare/${share}`, id)
+        await s.setJSON(`client/${id}`, { ...old, share })
+        return json({ ok: true, share })
+      }
+      if (!sub && req.method === "PATCH") {
+        const name = String((await req.json().catch(() => ({})))?.name || "").trim().slice(0, 80)
+        if (!name) return json({ error: "Give the client a name." }, 400)
+        await s.setJSON(`client/${id}`, { ...old, name })
+        return json({ ok: true })
+      }
+      if (!sub && req.method === "DELETE") {
+        if ((await all<Episode>("ep/")).some(ep => ep.client === id))
+          return json({ error: "Move or remove this client's episodes first." }, 409)
+        await s.delete(`cshare/${old.share}`)
+        await s.delete(`client/${id}`)
+        return json({ ok: true })
+      }
+    }
     if (what === "episode" && id && SAFE.test(id)) {
+      if (!sub && req.method === "PATCH") {
+        const old = await s.get(`ep/${id}`, { type: "json" }) as Episode | null
+        if (!old) return json({ error: "not found" }, 404)
+        const client = String((await req.json().catch(() => ({})))?.client || "")
+        if (client && !(SAFE.test(client) && await s.get(`client/${client}`))) return json({ error: "That client isn't on the desk." }, 400)
+        await s.setJSON(`ep/${id}`, { ...old, client: client || undefined })
+        return json({ ok: true })
+      }
       if (sub === "newlink" && req.method === "POST") {
         const old = await s.get(`ep/${id}`, { type: "json" }) as { share?: string } | null
         if (!old) return json({ error: "not found" }, 404)
@@ -139,13 +192,23 @@ export default async (req: Request, context: Context) => {
       if (req.method === "PUT") {
         const doc = await req.json().catch(() => null)
         if (!doc || !Array.isArray(doc.posts)) return json({ error: "That episode has no posts in it." }, 400)
-        const old = await s.get(`ep/${id}`, { type: "json" }) as { files?: string[]; share?: string; title?: string } | null
+        const old = await s.get(`ep/${id}`, { type: "json" }) as Episode | null
         // never let one client's episode replace another's that happens to share the id
         if (old && old.title && doc.title && old.title !== doc.title)
           return json({ error: `"${old.title}" is already on the desk under this name. Rename the zip, or remove that episode first.` }, 409)
         const share = old?.share || newLink()  // adding an episode again keeps its link
         await s.set(`share/${share}`, id)
-        await s.setJSON(`ep/${id}`, { ...doc, id, share })
+        // whose episode it is: as chosen, else as before, else the client named after the brand kit (made if new)
+        let client = doc.client && SAFE.test(String(doc.client)) && await s.get(`client/${doc.client}`) ? String(doc.client) : old?.client
+        if (!client && typeof doc.clientName === "string" && doc.clientName.trim()) {
+          const name = doc.clientName.trim().slice(0, 80)
+          const found = (await all<Client>("client/")).find(c => c.name.toLowerCase() === name.toLowerCase())
+          client = found?.id || (await makeClient(name)).id
+        }
+        delete doc.clientName
+        await s.setJSON(`ep/${id}`, { ...doc, id, share, client })
+        const owner = client ? await s.get(`client/${client}`, { type: "json" }) as Client | null : null
+        if (owner) return json({ ok: true, share, client: owner.id, clientName: owner.name, clientShare: owner.share })
         const keep = new Set(doc.files || [])
         for (const f of old?.files || []) if (!keep.has(f)) await deleteFile(f)
         return json({ ok: true, share })
@@ -154,7 +217,7 @@ export default async (req: Request, context: Context) => {
         const old = await s.get(`ep/${id}`, { type: "json" }) as { files?: string[]; share?: string } | null
         for (const f of old?.files || []) await deleteFile(f)
         if (old?.share) await s.delete(`share/${old.share}`)
-        const t = await s.list({ prefix: `tick/${id}~` })
+        const t = await s.list({ prefix: `tick/${id}~` })  // from when the desk had Posted ticks
         await Promise.all(t.blobs.map(b => s.delete(b.key)))
         await s.delete(`ep/${id}`)
         return json({ ok: true })
