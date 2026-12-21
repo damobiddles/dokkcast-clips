@@ -322,14 +322,26 @@ def kit(name, brand):
           f" -> {out}\nopen {out / 'kit.html'} in a browser")
 
 
+def guest_speaker(wd, brand):
+    """The guest's speaker number in plan.json: whichever speaker isn't the host (the numbers vary by episode).
+    The host is the brand kit's pick.host, or a speaker whose role says host."""
+    bare = lambda n: re.sub(r"^(dr|prof|professor|mr|mrs|ms|miss)\.?\s+", "", (n or "").strip().lower())
+    host = bare(brand.get("pick", {}).get("host"))  # "Dr Nara Daubeney" is the speaker "Nara Daubeney"
+    speakers = load_plan(wd).get("speakers", {})
+    return next((k for k, v in speakers.items()
+                 if bare(v.get("name")) != host and "host" not in (v.get("role") or "").lower()), None)
+
+
 def make_zip(name, title=None, brand=None):
     """The kit as one zip for Slack, with real files (not links) inside."""
     wd = work_dir(name)
     if not (wd / "kit" / "kit.html").exists():
         sys.exit(f"no kit yet: run `dokkpost.py kit {name}` first")
+    if not title and (wd / "app.json").exists():  # the guest named in Offcuts, as the app passes it
+        title = json.loads((wd / "app.json").read_text()).get("guest")
     if not title:
-        speakers = load_plan(wd).get("speakers", {}).values()
-        guest = next((w["name"] for w in speakers if w.get("name") and "host" not in w.get("role", "").lower()), name)
+        num = guest_speaker(wd, brand or {})
+        guest = load_plan(wd).get("speakers", {}).get(num, {}).get("name") or name
         title = re.sub(r"^(Dr|Prof|Professor|Mr|Mrs|Ms|Miss)\.?\s+", "", guest)
     out = READY if READY.is_dir() or STUDIO else wd  # Ready to post (or ~/Movies/Dokkcast); next to the kit otherwise
     out.mkdir(parents=True, exist_ok=True)
@@ -356,11 +368,7 @@ def finish(name, brand, music=None, title=None):
         sys.exit(r.returncode)
     g = ROOT / "dokkgraphics.py"
     if g.exists():
-        # the covers name the guest: whichever speaker isn't the host (the speaker numbers vary by episode)
-        host = brand.get("pick", {}).get("host", "")  # from the brand kit
-        speakers = load_plan(wd).get("speakers", {})
-        guest = next((k for k, v in speakers.items()
-                      if v.get("name") != host and v.get("role", "").lower() != "host"), None)
+        guest = guest_speaker(wd, brand)  # the covers name the guest
         if subprocess.run([sys.executable, str(g), name] + (["--guest", guest] if guest else [])).returncode:
             print("graphics failed; carrying on without covers")
     kit(name, brand)
