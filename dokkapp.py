@@ -25,7 +25,7 @@ from urllib.parse import quote, unquote, urlparse
 
 from dokkclip import DEFAULT_KIT, KITS, READY, ROOT, STUDIO, VIDEOS, day_off, read_kit
 from dokkpick import api_key
-import dokkbackup, dokkdesk
+import dokkbackup, dokkdesk, dokksync
 from dokkpost import DAYS, UPLOAD
 
 OUT = ROOT / "output"  # in the app, a link to <Offcuts>/Working files
@@ -317,6 +317,7 @@ def advance(name):
     finally:
         jobs.pop(name, None)
         dokkbackup.backup_soon()  # each step's results go to the cloud backup as soon as they're made
+        dokksync.push_soon(name)  # and the episode's records to the Posting Desk, the master copy
 
 
 def send_to_desk(name):
@@ -338,6 +339,7 @@ def desk_job(name):
     finally:
         jobs.pop(name, None)
         dokkbackup.backup_soon()  # the desk link too
+        dokksync.push_soon(name)
 
 
 def desk_info(wd):
@@ -827,6 +829,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/kit":
             r = save_kit(b)
             dokkbackup.backup_soon()
+            dokksync.push_soon("")  # brand kits and settings only
             return r
         if path == "/api/new":
             kit = b.get("kit") or DEFAULT_KIT
@@ -1012,6 +1015,7 @@ def main():
         if load_state(name).get("status") in ("running", "queued"):
             start(name)
     dokkbackup.backup_soon()  # whatever changed since last time, e.g. settings edited by hand
+    dokksync.push_soon()  # and every episode's records, so the Desk catches up with anything made offline
     url = f"http://127.0.0.1:{PORT}/"
     print(f"{studio()['name']} at {url}")
     if not os.environ.get("DOKK_NO_BROWSER"):

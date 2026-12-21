@@ -64,7 +64,7 @@ def save_key(key):
     KEY_FILE.chmod(0o600)
 
 
-def api(path, method="GET", body=None, kind="application/json", key=None, tries=3):
+def api(path, method="GET", body=None, kind="application/json", key=None, tries=3, raw=False):
     """One call to the desk's API, with the admin key; retried on a dropped connection or a server hiccup."""
     key = key or desk_key()
     if not key:
@@ -75,12 +75,15 @@ def api(path, method="GET", body=None, kind="application/json", key=None, tries=
                       headers={"x-admin-key": key, "content-type": kind, "user-agent": "Offcuts"})
         try:
             with urlopen(req, timeout=120) as r:
-                return json.loads(r.read() or b"{}")
+                data = r.read()
+                return data if raw else json.loads(data or b"{}")
         except HTTPError as e:
             try:
                 msg = json.loads(e.read() or b"{}").get("error")
             except ValueError:
                 msg = None
+            if e.code == 404 and raw:
+                return None
             if e.code == 403:
                 raise DeskError("the Posting Desk didn't accept the admin key: check it in Offcuts' settings")
             if e.code < 500 or attempt == tries:

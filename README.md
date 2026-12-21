@@ -58,6 +58,12 @@ Brand kits, Ready to post and Working files from the backup into `~/Offcuts`, br
 into `App/`, and settings.json into `~/.dokkcast/`. Add the keys again in Offcuts. Every episode, its calendar and
 its desk link are back; to remake clips, put the episode video back in Source files.
 
+The Posting Desk keeps a second, online copy of the same records (`dokksync.py`): once the Desk key is set,
+Offcuts sends each episode's working files (no videos or audio), the brand kits and the settings files to the
+Desk after every step, only what changed. On a new Mac, instead of copying from the backup, add the Desk key and
+run `python dokksync.py pull --all` (it only writes files the Mac doesn't have; `--overwrite` replaces ones that
+differ). `python dokksync.py status` lists what the Desk holds.
+
 ## Brand kits
 
 A kit is a folder with `kit.json` and a logo (SVG, PNG or JPEG), made and edited in the app:
@@ -87,6 +93,7 @@ The app runs these; each also works on its own from `App/` with `.venv/bin/pytho
 | `dokkgraphics.py <name>` | cover graphics per clip and shape |
 | `dokkpost.py kit / zip <name>` | the posting kit folder and its zip |
 | `dokkdesk.py <name>` | send the finished episode to the Posting Desk (only new or changed files) |
+| `dokksync.py push/pull/status` | keep each episode's records, the brand kits and settings on the Posting Desk |
 | `dokkclip.py` | the shared rendering: captions, logo, background, layouts |
 
 Layouts, caption style, music level and posting days and times are in `brand.json`. `dokkepisode.py`
