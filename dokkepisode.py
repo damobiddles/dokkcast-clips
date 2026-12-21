@@ -18,11 +18,11 @@ prep fills cuts with pauses, fillers and stutters it can find from timings. The 
 suggestions (awkward bits, repetition, hook, clips, stats) are added by Claude after reading
 transcript.txt, and every cut can be accepted or ignored before rendering.
 """
-import argparse, json, re, shutil, subprocess, sys, wave
+import argparse, hashlib, json, re, shutil, subprocess, sys, time, wave
 from pathlib import Path
 
 import dokkclip
-from dokkclip import ROOT, sh, load_brand, norm
+from dokkclip import ROOT, CommandFailed, media_problem, sh, load_brand, norm
 
 SR = 48000
 
@@ -311,7 +311,7 @@ def music_track(cfg, dur, beds, work, track=None, offset=0.0):
     out = work / "music.wav"
     sh(["ffmpeg", "-y", "-v", "error", "-stream_loop", "-1", "-ss", f"{offset:.2f}", "-i", str(tracks[0]), "-t", f"{dur:.3f}", "-af",
         f"aresample={SR},pan=mono|c0=0.5*c0+0.5*c1,loudnorm=I=-16:TP=-2,volume={cfg['level_db']}dB,"
-        f"volume='min(1,{gain})':eval=frame", "-ac", "1", str(out)])
+        f"volume='min(1,{gain})':eval=frame", "-ac", "1", str(out)], out=out)
     return out
 
 
@@ -321,9 +321,9 @@ def finish_audio(voice_wav, music_wav, cfg, out, duck=6):
         fc = (f"[0:a]{cfg['audio']},asplit[v][key];[1:a][key]sidechaincompress=threshold=0.02:ratio={duck}:"
               f"attack=20:release=400[m];[v][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[out]")
         sh(["ffmpeg", "-y", "-v", "error", "-i", str(voice_wav), "-i", str(music_wav), "-filter_complex", fc,
-            "-map", "[out]", "-ar", str(SR), str(out)])
+            "-map", "[out]", "-ar", str(SR), str(out)], out=out)
     else:
-        sh(["ffmpeg", "-y", "-v", "error", "-i", str(voice_wav), "-af", cfg["audio"], "-ar", str(SR), str(out)])
+        sh(["ffmpeg", "-y", "-v", "error", "-i", str(voice_wav), "-af", cfg["audio"], "-ar", str(SR), str(out)], out=out)
 
 
 def card_png(brand, path, width, title, sub, accent=True):
@@ -456,11 +456,30 @@ def framing(clip, shape, layout, speakers):
     return layout, ({"x": fr.get("x", 0.5)} if mode == "fill" else None)
 
 
-def render_clips(name, brand, only_id=None):
+# Bump when a change to the rendering itself should remake clips that were already made.
+RENDER_VERSION = 1
+
+
+def clip_fingerprint(clip, n, segs, plan, mcfg, brand, video):
+    """Everything a clip's videos depend on. A clip whose videos exist and whose fingerprint is unchanged
+    isn't made again, so Retry after a failure carries on from the clip that failed."""
+    music = plan.get("music")
+    stamp = lambda f: [str(f), Path(f).stat().st_mtime, Path(f).stat().st_size] if f and Path(f).exists() else str(f)
+    keys = ("clips", "layouts", "canvas", "captions", "logo", "episode", "show")
+    return hashlib.sha1(json.dumps({
+        "v": RENDER_VERSION, "clip": {k: v for k, v in clip.items() if k != "skip"}, "n": n, "segs": segs, "speakers": plan.get("speakers"),
+        "spellings": plan.get("spellings"), "music": stamp(music), "mcfg": mcfg, "video": stamp(video),
+        "brand": {k: brand.get(k) for k in keys}, "logo_file": stamp(brand.get("logo", {}).get("file")),
+    }, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def render_clips(name, brand, only_id=None, force=False):
     wd = work_dir(name); cdir = wd / "clips"; work = wd / ".work"
     cdir.mkdir(parents=True, exist_ok=True); work.mkdir(parents=True, exist_ok=True)
     plan = load_plan(wd)
     video, cfg = Path(plan["video"]), brand["episode"]
+    if not video.exists():
+        sys.exit(f"the episode video isn't at {video} any more: put it back in Source files and press Retry")
     info = probe(video)
     words = json.loads((wd / "words.json").read_text())
     turns = json.loads((wd / "turns.json").read_text())
@@ -468,57 +487,91 @@ def render_clips(name, brand, only_id=None):
     mcfg = dict(cfg["music"], **brand["clips"].get("music", {}))
     if plan.get("music_db") is not None:  # the level picked with the slider on posts.html
         mcfg["level_db"] = plan["music_db"]
-    x = None
-    for n, clip in enumerate(plan.get("clips", [])):
-        if (only_id and clip["id"] != only_id) or (not only_id and clip.get("skip")):
-            continue
+    if plan.get("music") and not Path(plan["music"]).exists():
+        sys.exit(f"the music track isn't at {plan['music']} any more: put it back in Source files and press Retry")
+    todo = [(n, c) for n, c in enumerate(plan.get("clips", []))
+            if (c["id"] == only_id if only_id else not c.get("skip"))]
+    x, failed, made, kept, t0 = None, [], 0, 0, time.time()
+    for k, (n, clip) in enumerate(todo, 1):
         stem = f"{name}_clip{clip['id']}"
         segs = keep_segments(plan["cuts"], clip["s"], clip["e"])
-        fwd = mapper(segs)
-        dur = sum(b - a for a, b in segs)
-        if x is None:
-            x = load_audio48(video)
-        write_wav(splice(x, segs), work / "clip_voice.wav")
-        # each clip starts somewhere else in the track so they don't all open on the same bars
-        music = music_track(mcfg, dur, [(0, dur)], work, plan.get("music"), offset=n * mcfg.get("offset_step", 30)) \
-            if mcfg.get("on", True) else None
-        finish_audio(work / "clip_voice.wav", music, cfg, work / "clip_mix.wav", mcfg.get("duck_ratio", 6))
-        src = work / f"{stem}.mp4"
-        sh(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-i", str(work / "clip_mix.wav"), "-filter_complex",
-            f"[0:v]{video_trim(segs, info['fps'])}[v]", "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-crf", "14",
-            "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-t", f"{dur:.3f}", str(src.with_suffix(".mov"))])
-        src = src.with_suffix(".mov")
-        cw, aside = [], 0
-        for w in words:
-            # sound notes from the transcriber, e.g. "(laughs)" or "[static]", never go on screen; one left
-            # unclosed ends after a few words rather than hiding the rest of the captions
-            if aside or re.match(r"[(\[]", w["w"]):
-                aside = 0 if re.search(r"[)\]][.,!?]*$", w["w"]) or aside >= 5 else aside + 1
-                continue
-            # a word straddling a join keeps only its surviving piece; mostly-cut words are dropped so they don't flash
-            ps = kept_pieces(w["s"], w["e"], segs)
-            if not ps or sum(b - a for a, b in ps) < 0.5 * max(w["e"] - w["s"], 0.01):
-                continue
-            a, b = max(ps, key=lambda q: q[1] - q[0])
-            cw.append({"w": w["w"], "s": round(fwd(a), 3), "e": round(fwd(b), 3)})
-        # the show's spellings, then this episode's own (plan.json "spellings", e.g. a guest's name)
-        cw = dokkclip.fix_ends(fix_names(cw, dict(cfg["spellings"], **plan.get("spellings", {}))), dur)
-        (cdir / f"{stem}.words.json").write_text(json.dumps(cw, indent=1))
-        ct = []
-        for t in turns:
-            # map each surviving piece, so a turn whose start or end was cut still steers the camera
-            for a, b in kept_pieces(t["s"], t["e"], segs):
-                a, b = round(fwd(a), 2), round(fwd(b), 2)
-                if ct and ct[-1]["spk"] == t["spk"] and a - ct[-1]["e"] < 0.05:
-                    ct[-1]["e"] = b
-                elif b > a:
-                    ct.append({"s": a, "e": b, "spk": t["spk"]})
-        (cdir / f"{stem}.turns.json").write_text(json.dumps(ct or [{"s": 0, "e": dur, "spk": 0}], indent=1))
-        for shape, layout in brand["clips"]["formats"].items():
-            layout, frame = framing(clip, shape, layout, len({t["spk"] for t in ct}))
-            dokkclip.render(src, cdir / f"{stem}.words.json", cdir / f"{stem}_{shape}.mp4", brand, work / "clip",
-                            layout, turns_json=cdir / f"{stem}.turns.json", frame=frame)
-        print(f"clip {clip['id']} '{clip.get('title', '')}' ({dur:.0f}s) done")
+        outs = [cdir / f"{stem}_{shape}.mp4" for shape in brand["clips"]["formats"]]
+        done = cdir / f"{stem}.done"
+        fp = clip_fingerprint(clip, n, segs, plan, mcfg, brand, video)
+        if not force and done.exists() and done.read_text().strip() == fp and not any(media_problem(o) for o in outs):
+            print(f"clip {clip['id']} ({k} of {len(todo)}) already made and unchanged, kept", flush=True)
+            kept += 1
+            continue
+        done.unlink(missing_ok=True)
+        print(f"clip {clip['id']} ({k} of {len(todo)}) '{clip.get('title', '')}' ...", flush=True)
+        try:
+            if x is None:
+                x = load_audio48(video)
+            render_clip(name, brand, clip, n, segs, plan, mcfg, info, words, turns, x, video, cdir, work)
+        except CommandFailed as e:
+            failed.append((clip, e.reason))
+            print(f"clip {clip['id']} failed: {e.reason}\n{e.code}", flush=True)
+            continue
+        done.write_text(fp + "\n")
+        made += 1
+        left = len(todo) - k
+        if left and made:
+            per = (time.time() - t0) / made
+            print(f"  about {max(1, round(per * left / 60))} min left for the other {left}", flush=True)
+    if kept:
+        print(f"{kept} clip{'s' if kept > 1 else ''} kept from before; {made} made now")
+    if failed:
+        # the last line is what Offcuts shows on the episode card
+        sys.exit("couldn't make " + "; ".join(f"clip {c['id']} ({why})" for c, why in failed)
+                 + ". The other clips are kept: press Retry to try just these again.")
+
+
+def render_clip(name, brand, clip, n, segs, plan, mcfg, info, words, turns, x, video, cdir, work):
+    cfg = brand["episode"]
+    stem = f"{name}_clip{clip['id']}"
+    fwd = mapper(segs)
+    dur = sum(b - a for a, b in segs)
+    write_wav(splice(x, segs), work / "clip_voice.wav")
+    # each clip starts somewhere else in the track so they don't all open on the same bars
+    music = music_track(mcfg, dur, [(0, dur)], work, plan.get("music"), offset=n * mcfg.get("offset_step", 30)) \
+        if mcfg.get("on", True) else None
+    finish_audio(work / "clip_voice.wav", music, cfg, work / "clip_mix.wav", mcfg.get("duck_ratio", 6))
+    src = work / f"{stem}.mov"
+    sh(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-i", str(work / "clip_mix.wav"), "-filter_complex",
+        f"[0:v]{video_trim(segs, info['fps'])}[v]", "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-crf", "14",
+        "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-t", f"{dur:.3f}", str(src)], out=src)
+    cw, aside = [], 0
+    for w in words:
+        # sound notes from the transcriber, e.g. "(laughs)" or "[static]", never go on screen; one left
+        # unclosed ends after a few words rather than hiding the rest of the captions
+        if aside or re.match(r"[(\[]", w["w"]):
+            aside = 0 if re.search(r"[)\]][.,!?]*$", w["w"]) or aside >= 5 else aside + 1
+            continue
+        # a word straddling a join keeps only its surviving piece; mostly-cut words are dropped so they don't flash
+        ps = kept_pieces(w["s"], w["e"], segs)
+        if not ps or sum(b - a for a, b in ps) < 0.5 * max(w["e"] - w["s"], 0.01):
+            continue
+        a, b = max(ps, key=lambda q: q[1] - q[0])
+        cw.append({"w": w["w"], "s": round(fwd(a), 3), "e": round(fwd(b), 3)})
+    # the show's spellings, then this episode's own (plan.json "spellings", e.g. a guest's name)
+    cw = dokkclip.fix_ends(fix_names(cw, dict(cfg["spellings"], **plan.get("spellings", {}))), dur)
+    (cdir / f"{stem}.words.json").write_text(json.dumps(cw, indent=1))
+    ct = []
+    for t in turns:
+        # map each surviving piece, so a turn whose start or end was cut still steers the camera
+        for a, b in kept_pieces(t["s"], t["e"], segs):
+            a, b = round(fwd(a), 2), round(fwd(b), 2)
+            if ct and ct[-1]["spk"] == t["spk"] and a - ct[-1]["e"] < 0.05:
+                ct[-1]["e"] = b
+            elif b > a:
+                ct.append({"s": a, "e": b, "spk": t["spk"]})
+    (cdir / f"{stem}.turns.json").write_text(json.dumps(ct or [{"s": 0, "e": dur, "spk": 0}], indent=1))
+    for shape, layout in brand["clips"]["formats"].items():
+        layout, frame = framing(clip, shape, layout, len({t["spk"] for t in ct}))
+        dokkclip.render(src, cdir / f"{stem}.words.json", cdir / f"{stem}_{shape}.mp4", brand, work / "clip",
+                        layout, turns_json=cdir / f"{stem}.turns.json", frame=frame)
+    src.unlink(missing_ok=True)  # the in-between copy, often a few hundred MB
+    print(f"clip {clip['id']} '{clip.get('title', '')}' ({dur:.0f}s) done", flush=True)
 
 
 def main():
@@ -529,6 +582,7 @@ def main():
     p.add_argument("--only", choices=["episode", "clips"])
     p.add_argument("--clip", type=int, help="render just this clip id")
     p.add_argument("--music", help="render: music file to put under the clips (remembered in plan.json)")
+    p.add_argument("--force", action="store_true", help="render: make every clip again, even ones already made and unchanged")
     p.add_argument("--speakers", type=int, default=2, help="prep: how many people talk in the episode")
     p.add_argument("--brand", default=str(ROOT / "brand.json"))
     a = p.parse_args()
@@ -551,7 +605,7 @@ def main():
         if a.only != "clips" and not a.clip:
             render_episode(name, brand)
         if a.only != "episode":
-            render_clips(name, brand, a.clip)
+            render_clips(name, brand, a.clip, a.force)
 
 
 if __name__ == "__main__":
