@@ -15,6 +15,11 @@
 //   PUT    /api/episode/:id               the episode's posts (+ client id, or clientName to file it by name)   admin
 //   DELETE /api/episode/:id               episode and its files   admin
 //   GET    /media/:id[?download=name]     a stored file, with Range support for video
+//   GET    /api/rec                       every episode's record index (Offcuts' working files, kept online)   admin
+//   GET    /api/rec/:ep                   one episode's index: {files: {path: {h, size, at}}}                  admin
+//   GET    /api/rec/:ep/<path>            one record file, as Offcuts sent it (gzip)                         admin
+//   PUT    /api/rec/:ep/<path>?h=<sha1>   store one record file (gzip, < 4 MB) and note it in the index      admin
+//   DELETE /api/rec/:ep                   an episode's records                                               admin
 import { getStore } from "@netlify/blobs"
 import type { Config, Context } from "@netlify/functions"
 
@@ -151,6 +156,7 @@ export default async (req: Request, context: Context) => {
       }
       if (sub === "part" && /^\d{1,3}$/.test(n || "")) { await s.set(`file/${id}/${+n}`, await req.arrayBuffer()); return json({ ok: true }) }
     }
+    if (what === "rec") return await records(req, parts.slice(2))
     if (what === "client") {
       if (!id && req.method === "POST") {
         const name = String((await req.json().catch(() => ({})))?.name || "").trim().slice(0, 80)
@@ -240,6 +246,54 @@ export default async (req: Request, context: Context) => {
     console.error(e)
     return json({ error: "Something went wrong on the server. Try again." }, 500)
   }
+}
+
+// Offcuts' records: each episode's transcript, picks, captions and settings (plus "_kits" and "_settings"), so the
+// Desk holds the master copy and any Mac can carry on. Admin only; never served to a client link.
+type RecIndex = { ep: string; files: Record<string, { h: string; size: number; at: string }> }
+const recName = (s: string) => s.length > 0 && s.length <= 120 && !/[\/\x00-\x1f]/.test(s) && s !== "." && s !== ".."
+const recPath = (p: string[]) => p.length > 0 && p.length <= 6 && p.join("/").length <= 400 && p.every(recName)
+
+async function records(req: Request, rest: string[]) {
+  const s = store()
+  let seg: string[]
+  try { seg = rest.map(decodeURIComponent) } catch { return json({ error: "bad path" }, 400) }
+  const [ep, ...path] = seg
+  if (!ep) {
+    if (req.method !== "GET") return json({ error: "not found" }, 404)
+    return json({ episodes: await all<RecIndex>("recidx/") })
+  }
+  if (!recName(ep)) return json({ error: "That episode name can't be stored." }, 400)
+  const idxKey = `recidx/${ep}`
+  if (!path.length) {
+    if (req.method === "GET") return json((await s.get(idxKey, { type: "json" })) || { ep, files: {} })
+    if (req.method === "DELETE") {
+      const list = await s.list({ prefix: `rec/${ep}/` })
+      await Promise.all(list.blobs.map(b => s.delete(b.key)))
+      await s.delete(idxKey)
+      return json({ ok: true })
+    }
+    return json({ error: "not found" }, 404)
+  }
+  if (!recPath(path)) return json({ error: "That file name can't be stored." }, 400)
+  const key = `rec/${ep}/${path.join("/")}`
+  if (req.method === "GET") {
+    const buf = await s.get(key, { type: "arrayBuffer" })
+    if (!buf) return json({ error: "not found" }, 404)
+    return new Response(buf, { headers: { "content-type": "application/gzip", "cache-control": "no-store" } })
+  }
+  if (req.method === "PUT") {
+    const h = new URL(req.url).searchParams.get("h") || ""
+    if (!/^[0-9a-f]{40}$/.test(h)) return json({ error: "Send the file's sha1 as ?h=." }, 400)
+    const body = await req.arrayBuffer()
+    if (!body.byteLength || body.byteLength > 4_400_000) return json({ error: "That file is empty or too big for the records." }, 400)
+    await s.set(key, body)
+    const idx = ((await s.get(idxKey, { type: "json" })) || { ep, files: {} }) as RecIndex
+    idx.files[path.join("/")] = { h, size: body.byteLength, at: new Date().toISOString() }
+    await s.setJSON(idxKey, idx)
+    return json({ ok: true })
+  }
+  return json({ error: "not found" }, 404)
 }
 
 async function deleteFile(id: string) {
