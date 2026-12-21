@@ -25,6 +25,7 @@ from urllib.parse import quote, unquote, urlparse
 
 from dokkclip import DEFAULT_KIT, KITS, READY, ROOT, STUDIO, VIDEOS, day_off, read_kit
 from dokkpick import api_key
+import dokkdesk
 from dokkpost import DAYS, UPLOAD
 
 OUT = ROOT / "output"  # in the app, a link to <Offcuts>/Working files
@@ -302,7 +303,11 @@ def advance(name):
                 st.pop("finish_started", None)
                 st["step"] = "done"; st["status"] = "done"; st["zip"] = episode_zip(name, st) or find_zip(name, st.get("guest"))
                 save_state(name, st)
-                notify(f"{st.get('guest') or name}: the posting kit and zip are ready")
+                if dokkdesk.desk_key():  # straight on to the Posting Desk, when this Mac has its key
+                    send_to_desk(name)
+                    st = load_state(name)
+                on = "" if st.get("desk_error") or not dokkdesk.desk_key() else " and on the Posting Desk"
+                notify(f"{st.get('guest') or name}: the posting kit and zip are ready{on}")
                 return
             else:
                 return
@@ -311,6 +316,35 @@ def advance(name):
         st.update(status="error", error=str(e)); save_state(name, st)
     finally:
         jobs.pop(name, None)
+
+
+def send_to_desk(name):
+    """Send a finished episode to the Posting Desk. A failure here never undoes the episode: the card says so
+    and offers Send again."""
+    st = load_state(name); st.update(desk_sending=True, desk_error=None); save_state(name, st)
+    try:
+        run(name, [PY, "dokkdesk.py", name])
+    except RuntimeError as e:
+        st = load_state(name); st["desk_error"] = re.sub(r"^dokkdesk\.py \S+ failed: (Posting Desk: )?", "", str(e))
+        save_state(name, st)
+    finally:
+        st = load_state(name); st.pop("desk_sending", None); save_state(name, st)
+
+
+def desk_job(name):
+    try:
+        send_to_desk(name)
+    finally:
+        jobs.pop(name, None)
+
+
+def desk_info(wd):
+    f = wd / "desk.json"
+    try:
+        d = json.loads(f.read_text()) if f.exists() else None
+    except ValueError:
+        return None
+    return {k: d.get(k) for k in ("link", "client", "sent")} if d else None
 
 
 def page(name, path):
@@ -559,6 +593,7 @@ def episodes(logs=True):
         st["kit_url"] = page(st["name"], "kit/kit.html")
         st["kit"] = st.get("kit") or DEFAULT_KIT
         st["all_posted"] = all_posted(p.parent)
+        st["desk"] = desk_info(p.parent)
         st["no_covers"] = st.get("status") == "done" and (p.parent / "kit").is_dir() and not any((p.parent / "kit").glob("*/cover *.png"))
         out.append(st)
     return out
@@ -709,7 +744,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"episodes": episodes(), "next_start": next_start(), "auto_pick": bool(can_pick()),
                                   "mode": pick_mode(), "has_claude": bool(claude_cli()),
                                   "claude_ready": claude_ready() if pick_mode() == "mac" else None,
-                                  "has_key": bool(api_key())})
+                                  "has_key": bool(api_key()), "has_desk_key": bool(dokkdesk.desk_key()),
+                                  "desk_url": dokkdesk.desk_url()})
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -752,6 +788,12 @@ class Handler(BaseHTTPRequestHandler):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(b["key"].strip())
             p.chmod(0o600)
+            return {"ok": True}
+        if path == "/api/deskkey":  # the Posting Desk's admin key, checked, then kept on this Mac only
+            try:
+                dokkdesk.save_key(b.get("key", "").strip())
+            except dokkdesk.DeskError as e:
+                raise ValueError(str(e)[0].upper() + str(e)[1:])
             return {"ok": True}
         if path == "/api/kit":
             return save_kit(b)
@@ -827,6 +869,18 @@ class Handler(BaseHTTPRequestHandler):
             if not f.is_relative_to(OUT / name) or not f.exists():
                 raise ValueError("can't find that file any more")
             subprocess.run(["open", "-R", str(f)])
+            return {"ok": True}
+        if path == "/api/desk":  # send (again) to the Posting Desk: only new or changed files go up
+            if name in jobs:
+                raise ValueError("wait for this step to finish first")
+            if st.get("status") != "done" or not (OUT / name / "kit" / "kit.html").exists():
+                raise ValueError("make the clips first: the desk gets what's in the posting kit")
+            if st.get("tidied"):
+                raise ValueError("its videos were tidied away, so add its zip on the desk by hand instead")
+            if not dokkdesk.desk_key():
+                raise ValueError("add the Posting Desk admin key under New episode, Settings first")
+            jobs[name] = threading.Thread(target=desk_job, args=(name,), daemon=True)
+            jobs[name].start()
             return {"ok": True}
         if path == "/api/tidy":
             if name in jobs or st.get("status") != "done":

@@ -38,6 +38,10 @@ http://127.0.0.1:8765 that Chrome can also install as an app; it answers only it
 6. **Calendar:** each day's post with its captions to copy and videos to drag in. Tick Posted; once all
    are posted, **Tidy up** deletes the videos from Working files and keeps the zip.
 
+7. **Posting Desk:** with the desk's admin key added once (New episode, Posting Desk), each finished episode
+   goes straight onto the Posting Desk in its brand kit's client library, and the card has **Copy client link**.
+   **Send to the desk again** after a remake uploads only what changed (`dokkdesk.py <name>` by hand).
+
 An episode card can also **Change brand** (no new transcription) or **Cancel project** (its working
 files go to the Bin; the video stays in Source files).
 
@@ -69,6 +73,7 @@ The app runs these; each also works on its own from `App/` with `.venv/bin/pytho
 | `dokkepisode.py render <name> --only clips` | the clips, framed as chosen on the review page |
 | `dokkgraphics.py <name>` | cover graphics per clip and shape |
 | `dokkpost.py kit / zip <name>` | the posting kit folder and its zip |
+| `dokkdesk.py <name>` | send the finished episode to the Posting Desk (only new or changed files) |
 | `dokkclip.py` | the shared rendering: captions, logo, background, layouts |
 
 Layouts, caption style, music level and posting days and times are in `brand.json`. `dokkepisode.py`

@@ -218,10 +218,11 @@ export default async (req: Request, context: Context) => {
         }
         delete doc.clientName
         await s.setJSON(`ep/${id}`, { ...doc, id, share, client })
-        const owner = client ? await s.get(`client/${client}`, { type: "json" }) as Client | null : null
-        if (owner) return json({ ok: true, share, client: owner.id, clientName: owner.name, clientShare: owner.share })
+        // the files of the version this replaces, now unused (before, an episode with a client kept them forever)
         const keep = new Set(doc.files || [])
         for (const f of old?.files || []) if (!keep.has(f)) await deleteFile(f)
+        const owner = client ? await s.get(`client/${client}`, { type: "json" }) as Client | null : null
+        if (owner) return json({ ok: true, share, client: owner.id, clientName: owner.name, clientShare: owner.share })
         return json({ ok: true, share })
       }
       if (req.method === "DELETE") {
