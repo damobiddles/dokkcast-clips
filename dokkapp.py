@@ -581,6 +581,27 @@ def start(name):
     jobs[name].start()
 
 
+def progress(log_text):
+    """Where making the clips has got to, from the render's own lines in the log (dokkepisode.py render_clips):
+    "Clip 4 of 9 · about 8 min left", then the covers, kit and zip, then the Posting Desk."""
+    lines = [l.strip() for l in log_text.splitlines() if l.strip()]
+    for i in range(len(lines) - 1, -1, -1):
+        l = lines[i]
+        if l.startswith("$ dokkdesk"):
+            return "Sending to the Posting Desk"
+        if l.startswith("$ dokkpost.py"):
+            return None  # this run hasn't reached the clips yet
+        m = re.match(r"clip \S+ \((\d+) of (\d+)\)", l)
+        if m:
+            k, n = int(m[1]), int(m[2])
+            if k == n and any(re.match(r"clip \S+ '.*' \(\d+s\) done$|clip \S+ failed", x) or x.endswith(", kept")
+                              or "kept from before" in x for x in lines[i:]):
+                return "Making the covers, kit and zip"
+            left = next((re.search(r"about (\d+) min left", x) for x in reversed(lines[:i]) if "min left" in x), None)
+            return f"Clip {k} of {n}" + (f" · about {left[1]} min left" if left and k > 1 else "")
+    return None
+
+
 def episodes(logs=True):
     out = []
     for p in sorted(OUT.glob("*/app.json"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -596,6 +617,7 @@ def episodes(logs=True):
         st["kit"] = st.get("kit") or DEFAULT_KIT
         st["all_posted"] = all_posted(p.parent)
         st["desk"] = desk_info(p.parent)
+        st["progress"] = progress(st["log"]) if st["running"] and st.get("step") == "finish" else None
         st["no_covers"] = st.get("status") == "done" and (p.parent / "kit").is_dir() and not any((p.parent / "kit").glob("*/cover *.png"))
         out.append(st)
     return out
