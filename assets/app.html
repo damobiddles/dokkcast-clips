@@ -198,6 +198,13 @@
     </div>
   </div>
 
+  <div class="card" id="backupcard">
+    <h2>Backup</h2>
+    <div class="dim" id="backup-line">Checking …</div>
+    <div class="row"><button id="backupnow">Back up now</button>
+      <span class="dim">Brand kits, finished zips, each episode's picks and captions, and settings go to the cloud after every step. Keep the episode videos and your keys somewhere safe too.</span></div>
+  </div>
+
   <div class="card" id="deskcard">
     <h2>Posting Desk</h2>
     <div id="desk-on" class="dim">Connected: finished episodes go straight to the Posting Desk, into their brand kit's client library.</div>
@@ -296,6 +303,20 @@ document.getElementById("savedeskkey").onclick = async () => {
   toast("Connected to the Posting Desk", true); refresh();
 };
 
+document.getElementById("backupnow").onclick = async () => {
+  const b = document.getElementById("backupnow"); b.disabled = true; b.textContent = "Backing up …";
+  try { const r = await post("/api/backup", {}); toast("Backed up to " + r.where, true); }
+  finally { b.disabled = false; b.textContent = "Back up now"; refresh(); }
+};
+function ago(iso) {
+  const m = Math.round((Date.now() - new Date(iso)) / 60000);
+  return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
+}
+function backupLine(bk) {
+  if (!bk || !bk.where) return `<span class="warn">Not backed up: this Mac has no iCloud Drive or Google Drive folder. Turn on iCloud Drive.</span>`;
+  if (bk.error) return `<span class="warn">The last backup didn't finish: ${esc(bk.error)}</span>`;
+  return bk.at ? `Backed up ${ago(bk.at)} to ${esc(bk.where.replace(/^.*Mobile Documents\/com~apple~CloudDocs/, "iCloud Drive"))}.` : "Not backed up yet.";
+}
 function deskLine(ep) {
   if (ep.desk_sending) return ` <span class="spin"></span>Sending to the Posting Desk …`;
   if (ep.desk_error) return ` <span class="warn">It didn't reach the Posting Desk: ${esc(ep.desk_error)}</span>`;
@@ -341,6 +362,7 @@ function actions(ep) {
 function draw() {
   document.querySelectorAll("input[name=mode]").forEach(r => r.checked = r.value === state.mode);
   document.getElementById("keyrow").style.display = state.mode === "api" && !state.has_key ? "block" : "none";
+  document.getElementById("backup-line").innerHTML = backupLine(state.backup);
   document.getElementById("desk-on").hidden = !state.has_desk_key;
   document.getElementById("desk-off").hidden = !!state.has_desk_key;
   document.getElementById("macrow").style.display = state.mode === "mac" && state.claude_ready === false ? "block" : "none";

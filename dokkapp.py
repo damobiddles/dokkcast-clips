@@ -25,7 +25,7 @@ from urllib.parse import quote, unquote, urlparse
 
 from dokkclip import DEFAULT_KIT, KITS, READY, ROOT, STUDIO, VIDEOS, day_off, read_kit
 from dokkpick import api_key
-import dokkdesk
+import dokkbackup, dokkdesk
 from dokkpost import DAYS, UPLOAD
 
 OUT = ROOT / "output"  # in the app, a link to <Offcuts>/Working files
@@ -316,6 +316,7 @@ def advance(name):
         st.update(status="error", error=str(e)); save_state(name, st)
     finally:
         jobs.pop(name, None)
+        dokkbackup.backup_soon()  # each step's results go to the cloud backup as soon as they're made
 
 
 def send_to_desk(name):
@@ -336,6 +337,7 @@ def desk_job(name):
         send_to_desk(name)
     finally:
         jobs.pop(name, None)
+        dokkbackup.backup_soon()  # the desk link too
 
 
 def desk_info(wd):
@@ -745,7 +747,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "mode": pick_mode(), "has_claude": bool(claude_cli()),
                                   "claude_ready": claude_ready() if pick_mode() == "mac" else None,
                                   "has_key": bool(api_key()), "has_desk_key": bool(dokkdesk.desk_key()),
-                                  "desk_url": dokkdesk.desk_url()})
+                                  "desk_url": dokkdesk.desk_url(), "backup": dokkbackup.status()})
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -795,8 +797,15 @@ class Handler(BaseHTTPRequestHandler):
             except dokkdesk.DeskError as e:
                 raise ValueError(str(e)[0].upper() + str(e)[1:])
             return {"ok": True}
+        if path == "/api/backup":  # back up now, and say where it went
+            try:
+                return {"ok": True, "where": str(dokkbackup.backup(quiet=True))}
+            except RuntimeError as e:
+                raise ValueError(str(e))
         if path == "/api/kit":
-            return save_kit(b)
+            r = save_kit(b)
+            dokkbackup.backup_soon()
+            return r
         if path == "/api/new":
             kit = b.get("kit") or DEFAULT_KIT
             if not (KITS / kit / "kit.json").exists():
@@ -980,6 +989,7 @@ def main():
     for name in [p.parent.name for p in OUT.glob("*/app.json")]:  # carry on with anything that was running
         if load_state(name).get("status") in ("running", "queued"):
             start(name)
+    dokkbackup.backup_soon()  # whatever changed since last time, e.g. settings edited by hand
     url = f"http://127.0.0.1:{PORT}/"
     print(f"{studio()['name']} at {url}")
     if not os.environ.get("DOKK_NO_BROWSER"):
