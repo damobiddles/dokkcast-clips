@@ -351,7 +351,9 @@ def finish(name, brand, music=None, title=None):
     """After approval: render the approved clips (with music), make graphics, then the kit and the zip."""
     wd = work_dir(name)
     cmd = [sys.executable, str(ROOT / "dokkepisode.py"), "render", name, "--only", "clips"]
-    subprocess.run(cmd + (["--music", music] if music else []), check=True)
+    r = subprocess.run(cmd + (["--music", music] if music else []))
+    if r.returncode:  # render has already said which clip failed and why; that stays the last line Offcuts shows
+        sys.exit(r.returncode)
     g = ROOT / "dokkgraphics.py"
     if g.exists():
         # the covers name the guest: whichever speaker isn't the host (the speaker numbers vary by episode)

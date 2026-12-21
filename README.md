@@ -32,6 +32,9 @@ http://127.0.0.1:8765 that Chrome can also install as an app; it answers only it
    Choose how it's framed (Fill and drag, Whole shot, or Follow speaker for two people), set the music
    level, edit the captions and dates, tick Approve, then **Save and make the clips**.
 5. **Make** (about 20 minutes): renders the approved clips with music, the covers, the kit and the zip.
+   Every file is checked as it's made and made again once if it comes out empty or unreadable. If a clip
+   still fails, the others carry on, the card names the clip and why, and **Retry** makes only what's
+   missing or changed (`dokkepisode.py render <name> --only clips --force` remakes them all).
 6. **Calendar:** each day's post with its captions to copy and videos to drag in. Tick Posted; once all
    are posted, **Tidy up** deletes the videos from Working files and keeps the zip.
 

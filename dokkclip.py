@@ -34,11 +34,51 @@ if Path("/opt/homebrew/lib").is_dir():
         filter(None, [os.environ.get("DYLD_FALLBACK_LIBRARY_PATH"), "/opt/homebrew/lib", "/usr/local/lib", "/usr/lib"]))
 
 
-def sh(cmd, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
-    if r.returncode:
-        sys.exit(f"command failed: {' '.join(map(str, cmd))}\n{r.stderr[-2000:]}")
-    return r
+class CommandFailed(SystemExit):
+    """A tool command that failed. Uncaught it ends the program with its message, as sys.exit did;
+    a caller that can carry on (e.g. with the next clip) catches it. .reason is one readable line."""
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
+def media_problem(path, min_dur=0.1):
+    """Why a rendered audio or video file is no good (missing, empty, unreadable, too short), or None."""
+    path = Path(path)
+    if not path.is_file():
+        return "no file was written"
+    if path.stat().st_size == 0:
+        return "the file came out empty (0 bytes)"
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    try:
+        dur = float(r.stdout.strip())
+    except ValueError:
+        return "the file can't be read (" + (last_line(r.stderr) or "no duration") + ")"
+    return f"the file is only {dur:.2f}s long" if dur < min_dur else None
+
+
+def last_line(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    return lines[-1][:300] if lines else ""
+
+
+def sh(cmd, out=None, tries=None, **kw):
+    """Run a command; stop with its error if it fails. With out (the file it writes), also check that file
+    is a real, playable file, and run the command again if it isn't (tries: 2 by default), since ffmpeg on
+    a busy Mac now and then leaves an empty file without saying why."""
+    tries = tries or (2 if out else 1)
+    for attempt in range(1, tries + 1):
+        if out:
+            Path(out).unlink(missing_ok=True)  # never mistake an old file for this run's
+        r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+        problem = f"{Path(cmd[0]).name} stopped: {last_line(r.stderr) or f'exit code {r.returncode}'}" if r.returncode \
+            else (f"{Path(out).name}: {media_problem(out)}" if out and media_problem(out) else None)
+        if not problem:
+            return r
+        if attempt < tries:
+            print(f"  {problem}; trying again ({attempt + 1} of {tries})", flush=True)
+    raise CommandFailed(f"command failed: {' '.join(map(str, cmd))}\n{r.stderr[-2000:]}\n{problem}", problem)
 
 
 def load_brand(path, name=None):
@@ -436,7 +476,7 @@ def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=No
     sh(["ffmpeg", "-y", "-v", "error"] + inputs + [
         "-filter_complex", fc, "-map", "[out]", "-map", "0:a?", "-t", f"{dur}", "-c:v", "libx264", "-crf", "18",
         "-preset", "medium", "-pix_fmt", "yuv420p", "-r", fps, "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart", str(out_mp4)])
+        "-movflags", "+faststart", str(out_mp4)], out=out_mp4)
     print(f"rendered -> {out_mp4}")
 
 
