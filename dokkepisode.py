@@ -537,8 +537,13 @@ def render_clip(name, brand, clip, n, segs, plan, mcfg, info, words, turns, x, v
         if mcfg.get("on", True) else None
     finish_audio(work / "clip_voice.wav", music, cfg, work / "clip_mix.wav", mcfg.get("duck_ratio", 6))
     src = work / f"{stem}.mov"
-    sh(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-i", str(work / "clip_mix.wav"), "-filter_complex",
-        f"[0:v]{video_trim(segs, info['fps'])}[v]", "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-crf", "14",
+    # seek to the clip rather than decoding the episode from the start up to it (minutes, for a late clip);
+    # ffmpeg's accurate seek starts the timestamps at lo, so the kept segments shift by lo too
+    lo = max(0.0, segs[0][0] - 1.0)
+    local = [(a - lo, b - lo) for a, b in segs]
+    sh(["ffmpeg", "-y", "-v", "error", "-ss", f"{lo:.3f}", "-t", f"{segs[-1][1] - lo + 1:.3f}", "-i", str(video),
+        "-i", str(work / "clip_mix.wav"), "-filter_complex",
+        f"[0:v]{video_trim(local, info['fps'])}[v]", "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-crf", "14",
         "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-t", f"{dur:.3f}", str(src)], out=src)
     cw, aside = [], 0
     for w in words:
