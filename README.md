@@ -45,6 +45,19 @@ http://127.0.0.1:8765 that Chrome can also install as an app; it answers only it
 An episode card can also **Change brand** (no new transcription) or **Cancel project** (its working
 files go to the Bin; the video stays in Source files).
 
+## If the Mac is lost
+
+Offcuts backs itself up (`dokkbackup.py`) when it opens and after every step, to "Offcuts backup" in iCloud Drive
+(or Google Drive, or settings.json `backup_dir`): Brand kits, Ready to post, each episode's Working files without
+its videos (transcript, picks, captions, framing, dates, desk link) and the settings files. Nothing is deleted from
+the backup. The New episode page shows when it last ran. Not in the backup: the episode videos in Source files
+(keep the originals elsewhere) and the keys (Claude, Posting Desk, Auphonic: keep them in a password manager).
+
+On a new Mac: clone this repository into `~/Offcuts/App`, run `./setup.sh` and `scripts/make_app.sh`, then copy
+Brand kits, Ready to post and Working files from the backup into `~/Offcuts`, brand.json and final-cut.config.json
+into `App/`, and settings.json into `~/.dokkcast/`. Add the keys again in Offcuts. Every episode, its calendar and
+its desk link are back; to remake clips, put the episode video back in Source files.
+
 ## Brand kits
 
 A kit is a folder with `kit.json` and a logo (SVG, PNG or JPEG), made and edited in the app:
