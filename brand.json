@@ -106,6 +106,7 @@
     }
   },
   "clips": {
+    "encoder": "auto",
     "formats": {
       "portrait": "speaker",
       "square": "square"

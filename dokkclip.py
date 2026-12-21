@@ -399,6 +399,24 @@ def pan_expression(runs, xs, lead, pan):
     return f"{x0:.1f}" + "".join(f"+{t}" for t in terms)
 
 
+X264 = ["-c:v", "libx264", "-crf", "18", "-preset", "medium"]
+# the Mac's own video encoder: several times faster than x264, at a bitrate that keeps a 1080x1920 clip crisp
+VIDEOTOOLBOX = ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-profile:v", "high"]
+_hw = {}
+
+
+def encoder(brand):
+    """How the finished clips are encoded: brand.json clips "encoder": "auto" (the Mac's hardware encoder
+    where ffmpeg has it, else x264), "hardware" or "x264"."""
+    mode = brand.get("clips", {}).get("encoder", "auto")
+    if mode == "x264" or sys.platform != "darwin":
+        return X264
+    if "vt" not in _hw:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
+        _hw["vt"] = "h264_videotoolbox" in r.stdout
+    return VIDEOTOOLBOX if _hw["vt"] else X264
+
+
 def layout_brand(brand, L):
     """A layout may override canvas size, caption and logo settings (e.g. square, landscape)."""
     b = json.loads(json.dumps(brand))
@@ -473,10 +491,17 @@ def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=No
     else:
         fc += "[a]null[a2];"
     fc += f"[a2]subtitles={ass.as_posix()}:fontsdir={fonts}[out]"
-    sh(["ffmpeg", "-y", "-v", "error"] + inputs + [
-        "-filter_complex", fc, "-map", "[out]", "-map", "0:a?", "-t", f"{dur}", "-c:v", "libx264", "-crf", "18",
-        "-preset", "medium", "-pix_fmt", "yuv420p", "-r", fps, "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart", str(out_mp4)], out=out_mp4)
+    cmd = lambda enc: ["ffmpeg", "-y", "-v", "error"] + inputs + [
+        "-filter_complex", fc, "-map", "[out]", "-map", "0:a?", "-t", f"{dur}", *enc,
+        "-pix_fmt", "yuv420p", "-r", fps, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_mp4)]
+    enc = encoder(brand)
+    try:
+        sh(cmd(enc), out=out_mp4, tries=None if enc == X264 else 1)  # a hardware failure goes straight to x264
+    except CommandFailed as e:
+        if enc == X264:
+            raise
+        print(f"  the Mac's video encoder didn't manage it ({e.reason}); using the slower one", flush=True)
+        sh(cmd(X264), out=out_mp4)
     print(f"rendered -> {out_mp4}")
 
 
