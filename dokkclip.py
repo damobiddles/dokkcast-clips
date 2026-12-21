@@ -300,8 +300,9 @@ def make_logo(brand, path):
 def detect_crop(video):
     """Find the picture band inside a letterboxed frame. Only vertical bars are
     trimmed: dark studio backdrops at the sides would otherwise be cropped off."""
+    # some files list the stream twice (e.g. 4K camera files), so take the first value
     wid = int(sh(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width",
-                  "-of", "csv=p=0", str(video)]).stdout)
+                  "-of", "csv=p=0", str(video)]).stdout.split()[0])
     r = sh(["ffmpeg", "-i", str(video), "-t", "10", "-vf", "cropdetect=limit=24:round=2:reset=0",
             "-f", "null", "-"])
     m = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
@@ -418,7 +419,7 @@ def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=No
     W, H = c["width"], c["height"]
     dur = float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)]).stdout)
     fps = sh(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
-              "-of", "csv=p=0", str(video)]).stdout.strip()  # keep the source's frame rate
+              "-of", "csv=p=0", str(video)]).stdout.split()[0]  # keep the source's frame rate (first, if listed twice)
     try:
         n, _, d = fps.partition("/")
         ok = 10 < float(n) / float(d or 1) <= 61
