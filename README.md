@@ -64,6 +64,26 @@ Desk after every step, only what changed. On a new Mac, instead of copying from 
 run `python dokksync.py pull --all` (it only writes files the Mac doesn't have; `--overwrite` replaces ones that
 differ). `python dokksync.py status` lists what the Desk holds.
 
+## Episode videos online (Posting Desk → Episode videos)
+
+The Desk's admin page `/videos.html` (Manage → Episode videos) uploads an episode video from any browser
+straight to Cloudflare R2, in 64 MB pieces, four at a time, through signed links that last an hour. The video never
+passes through the Desk's functions. If an upload stops, choosing the same file again carries on from the pieces
+already up. Videos can be downloaded or deleted there. Only the admin key opens it.
+
+Set-up, once:
+1. Cloudflare → R2: create the bucket `offcuts-videos`.
+2. The bucket's Settings → CORS policy:
+
+        [{"AllowedOrigins": ["https://offcuts-posting-desk.netlify.app"], "AllowedMethods": ["PUT", "GET"],
+          "AllowedHeaders": ["*"], "ExposeHeaders": ["ETag"], "MaxAgeSeconds": 3600}]
+
+3. R2 → Manage API tokens → Create API token: Object Read & Write, for `offcuts-videos` only.
+4. Netlify → offcuts-posting-desk → Environment variables: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
+   `R2_SECRET_ACCESS_KEY` (and `R2_BUCKET` if the bucket has another name). Then redeploy.
+
+Until then the page says video storage isn't connected. The keys only ever live in Netlify.
+
 ## Brand kits
 
 A kit is a folder with `kit.json` and a logo (SVG, PNG or JPEG), made and edited in the app:
