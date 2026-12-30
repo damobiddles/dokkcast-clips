@@ -20,8 +20,10 @@
 //   GET    /api/rec/:ep/<path>            one record file, as Offcuts sent it (gzip)                         admin
 //   PUT    /api/rec/:ep/<path>?h=<sha1>   store one record file (gzip, < 4 MB) and note it in the index      admin
 //   DELETE /api/rec/:ep                   an episode's records                                               admin
+//   /api/videos/...                       episode videos in Cloudflare R2, uploaded from the browser (../lib/videos.mts)  admin
 import { getStore } from "@netlify/blobs"
 import type { Config, Context } from "@netlify/functions"
+import { videos } from "../lib/videos.mjs"
 
 const store = () => getStore({ name: "desk", consistency: "strong" })
 const SAFE = /^[A-Za-z0-9_-]{1,80}$/
@@ -157,6 +159,7 @@ export default async (req: Request, context: Context) => {
       if (sub === "part" && /^\d{1,3}$/.test(n || "")) { await s.set(`file/${id}/${+n}`, await req.arrayBuffer()); return json({ ok: true }) }
     }
     if (what === "rec") return await records(req, parts.slice(2))
+    if (what === "videos") return await videos(req, parts.slice(2), k => Netlify.env.get(k))
     if (what === "client") {
       if (!id && req.method === "POST") {
         const name = String((await req.json().catch(() => ({})))?.name || "").trim().slice(0, 80)
