@@ -17,7 +17,7 @@ Pick the episode video and a music track, and it runs each step in order:
 Each episode's progress is kept in output/<name>/app.json, so the app can be closed and opened
 again at any point. Nothing leaves the Mac except the transcript, which goes to Claude to pick the clips.
 """
-import json, os, re, shutil, signal, subprocess, sys, threading, time, webbrowser
+import importlib.util, json, os, re, shutil, signal, subprocess, sys, threading, time, webbrowser
 from datetime import date, datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -177,9 +177,7 @@ def can_pick():
         return "mac" if claude_cli() else None
     if mode != "api":
         return None
-    try:
-        import anthropic  # noqa: F401
-    except ImportError:
+    if importlib.util.find_spec("anthropic") is None:
         return None
     return "api" if api_key() else None
 
