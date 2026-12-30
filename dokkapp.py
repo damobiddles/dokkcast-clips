@@ -23,10 +23,10 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
-from dokkclip import DEFAULT_KIT, KITS, READY, ROOT, STUDIO, VIDEOS, day_off, read_kit
+from dokkclip import DEFAULT_KIT, KITS, READY, ROOT, STUDIO, VIDEOS, day_off, logo_scale, read_kit
 from dokkpick import api_key
 import dokkbackup, dokkdesk, dokksync
-from dokkpost import DAYS, UPLOAD
+from dokkpost import DAYS
 
 OUT = ROOT / "output"  # in the app, a link to <Offcuts>/Working files
 PY = sys.executable
@@ -48,12 +48,31 @@ def state_path(name):
 
 def load_state(name):
     p = state_path(name)
-    return json.loads(p.read_text()) if p.exists() else None
+    for _ in range(3):  # a write in progress elsewhere: try again in a moment
+        try:
+            return json.loads(p.read_text()) if p.exists() else None
+        except ValueError:
+            time.sleep(0.05)
+    return None
 
 
 def save_state(name, st):
-    state_path(name).parent.mkdir(parents=True, exist_ok=True)
-    state_path(name).write_text(json.dumps(st, indent=1))
+    """Written whole, then swapped in, so the page never reads half a file."""
+    p = state_path(name)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".app.{threading.get_ident()}.json")
+    tmp.write_text(json.dumps(st, indent=1))
+    tmp.replace(p)
+
+
+def tail(path, n=3000):
+    """The end of a log, without reading all of it."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - n))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 def log(name, text):
@@ -72,13 +91,16 @@ def run(name, cmd):
         r.wait()
     st = load_state(name); st.pop("pid", None); save_state(name, st)
     if r.returncode:  # the tool's last line usually says what went wrong
-        last = [l for l in (OUT / name / "app.log").read_text().splitlines() if l.strip()][-1:]
+        last = [l for l in tail(OUT / name / "app.log").splitlines() if l.strip()][-1:]
         raise RuntimeError(f"{Path(cmd[1]).name} {cmd[2]} failed: {last[0].strip()[:200] if last else 'see Details'}")
 
 
 def mac(script):
     """Run AppleScript and return what it prints, or None if the user cancelled."""
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    except OSError:  # not a Mac
+        return None
     return r.stdout.strip() or None if r.returncode == 0 else None
 
 
@@ -101,7 +123,10 @@ def next_start():
     Once an episode's posts are approved, only those count: the ones left out won't go out."""
     last = date.today()
     for pj in OUT.glob("*/posts.json"):
-        posts = json.loads(pj.read_text()).get("posts", [])
+        try:
+            posts = json.loads(pj.read_text()).get("posts", [])
+        except (ValueError, OSError):
+            continue
         for p in [p for p in posts if p.get("approved")] or posts:
             try:
                 last = max(last, datetime.strptime(p["when"][:10], "%Y-%m-%d").date())
@@ -126,9 +151,15 @@ def settings():
     return json.loads(p.read_text()) if p.exists() else {}
 
 
+_cli = {"at": 0, "path": None}
+
+
 def claude_cli():
-    from dokkpick import claude_cli as find
-    return find()
+    """Claude Code on this Mac (looked for at most every 30 seconds: the page asks every few)."""
+    if time.time() - _cli["at"] > 30:
+        from dokkpick import claude_cli as find
+        _cli.update(at=time.time(), path=find())
+    return _cli["path"]
 
 
 login = {"ok": None, "at": 0}  # is Claude Code signed in? checked in the background, at most once a minute
@@ -231,6 +262,26 @@ def refind_video(name, st):
     log(name, f"found the video in Source files: {found.name}")
 
 
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".mxf"}
+MUSIC_EXT = {".wav", ".mp3", ".m4a", ".aac", ".aif", ".aiff", ".flac"}
+
+
+def sources():
+    """Source files' videos and music, by folder (the top level first), for the pickers on New episode.
+    Episode links Offcuts made itself and hidden files are left out."""
+    out = {"video": [], "music": []}
+    if not VIDEOS.is_dir():
+        return out
+    for f in sorted(VIDEOS.rglob("*"), key=lambda f: (len(f.relative_to(VIDEOS).parts) > 1, str(f.relative_to(VIDEOS)).lower())):
+        rel = f.relative_to(VIDEOS)
+        if f.is_symlink() or any(x.startswith(".") for x in rel.parts) or not f.is_file():
+            continue
+        kind = "video" if f.suffix.lower() in VIDEO_EXT else "music" if f.suffix.lower() in MUSIC_EXT else None
+        if kind:
+            out[kind].append({"path": str(f), "name": f.name, "folder": str(rel.parent) if rel.parent != Path(".") else ""})
+    return out
+
+
 def keep_photo(name, path):
     """Copy the guest photo into the episode folder straight away: one dragged from Photos is a
     temporary file that macOS soon deletes."""
@@ -278,7 +329,17 @@ def advance(name):
                     if not how:  # leave the request ready for Claude in chat, then wait
                         run(name, [PY, "dokkpick.py", name, "--prompt"] + who)
                         st["status"] = "waiting"; st["waiting"] = "picks"; save_state(name, st); return
-                    run(name, [PY, "dokkpick.py", name] + (["--claude"] if how == "mac" else []) + who)
+                    try:
+                        run(name, [PY, "dokkpick.py", name] + (["--claude"] if how == "mac" else []) + who)
+                    except RuntimeError as e:
+                        if how != "mac" or "signed in" not in str(e):
+                            raise
+                        # Claude Code is there but not signed in: wait for Claude in chat instead of stopping
+                        run(name, [PY, "dokkpick.py", name, "--prompt"] + who)
+                        st = load_state(name)
+                        st.update(status="waiting", waiting="picks", pick_note="signin"); save_state(name, st); return
+                    st = load_state(name)
+                st.pop("pick_note", None)
                 st["step"] = "review"
             elif step == "review":
                 st.pop("finish_started", None)
@@ -356,41 +417,6 @@ def page(name, path):
 
 
 
-def calendar():
-    """Every post from every finished episode, in date order: the videos, covers and copy from its
-    kit, and which platforms have been posted (ticked in the app, kept in output/<name>/posted.json)."""
-    out = []
-    shapes = json.loads((ROOT / "brand.json").read_text())["social"]["shapes"]
-    for st in episodes(logs=False):
-        name, wd = st["name"], OUT / st["name"]
-        if not (wd / "posts.json").exists() or not (wd / "kit").is_dir():
-            continue
-        posts = json.loads((wd / "posts.json").read_text())["posts"]
-        posted = json.loads((wd / "posted.json").read_text()) if (wd / "posted.json").exists() else {}
-        for p in [p for p in posts if p.get("approved")] or posts:  # as the kit has them
-            try:
-                d = f"{datetime.fromisoformat(p['when']):%Y-%m-%d %a} clip{p['clip']}"
-            except (KeyError, TypeError, ValueError):  # no usable date: leave it off rather than break the calendar
-                continue
-            kit = wd / "kit" / d
-            vids = {}  # a video per platform (older kits) or one per shape
-            for pl, on in p.get("platforms", {}).items():
-                f = next((f for f in (kit / f"{pl}.mp4", kit / f"{shapes.get(pl, 'portrait')}.mp4") if f.exists()), None)
-                if on and f:
-                    vids[pl] = f.name
-            pls = list(vids) if not st.get("tidied") else [pl for pl, on in p.get("platforms", {}).items() if on]
-            if not pls:
-                continue
-            out.append({"episode": name, "guest": st.get("guest") or name, "role": st.get("role", ""),
-                        "when": p["when"].replace(" ", "T"), "clip": p["clip"], "title": p.get("title", ""),
-                        "copy": dict(p.get("copy", {}), youtube_title=re.sub(r"\s*#\w+", "", p.get("copy", {}).get("youtube_title", "")).strip()),
-                        "platforms": pls, "dir": f"kit/{d}",
-                        "files": {pl: page(name, f"kit/{d}/{v}") for pl, v in vids.items()},
-                        "paths": {pl: f"kit/{d}/{v}" for pl, v in vids.items()}, "tidied": bool(st.get("tidied")),
-                        "covers": [page(name, f"kit/{d}/{c.name}") for c in sorted(kit.glob("cover *.png"))],
-                        "posted": posted.get(str(p["clip"]), {})})
-    return sorted(out, key=lambda p: p["when"])
-
 
 # ------------------------------------------------------------------ brand kits
 KIT_FIELDS = ("show", "host", "host_role", "about", "notes")
@@ -444,6 +470,8 @@ def save_kit(b):
     for f in KIT_FIELDS:
         if f in b:
             k[f] = str(b[f]).strip()
+    if "logo_size" in b:
+        k["logo_size"] = round(logo_scale(b) * 100)
     colors = b.get("colors") or {}
     k["colors"] = {c: v for c, v in dict(k.get("colors", {}), **colors).items() if re.fullmatch(r"#[0-9A-Fa-f]{6}", v or "")}
     d.mkdir(parents=True, exist_ok=True)
@@ -464,19 +492,8 @@ def save_kit(b):
     return {"name": name}
 
 
-def all_posted(wd):
-    """Every platform of every post in the kit ticked as posted on the calendar."""
-    if not (wd / "posts.json").exists():
-        return False
-    posts = json.loads((wd / "posts.json").read_text())["posts"]
-    posted = json.loads((wd / "posted.json").read_text()) if (wd / "posted.json").exists() else {}
-    posts = [p for p in posts if p.get("approved")] or posts
-    return bool(posts) and all(posted.get(str(p["clip"]), {}).get(pl) for p in posts
-                                for pl, on in p.get("platforms", {}).items() if on)
-
-
 def tidy(name, st):
-    """Once everything's posted: delete the episode's videos from Working files, keeping the zip (the one copy
+    """Once it's finished (and on Posting Desk): delete the episode's videos from Working files, keeping the zip (the one copy
     that's needed), the transcript, picks and captions, so it can still be remade from the source video."""
     wd = OUT / name
     z = episode_zip(name, st) or find_zip(name, st.get("guest"))
@@ -503,7 +520,8 @@ def not_in_zip(wd, z):
     import zipfile
     try:
         with zipfile.ZipFile(z) as zf:
-            have = {(i.filename.split("kit/", 1)[-1], i.file_size) for i in zf.infolist()}
+            # entries are "<top folder>/<post folder>/<video>": the top folder is "kit" or the zip's name
+            have = {(i.filename.split("/", 1)[-1], i.file_size) for i in zf.infolist()}
     except (OSError, zipfile.BadZipFile):
         return ["anything: it can't be opened"]
     want = [f for f in (wd / "kit").glob("*/*.mp4")]
@@ -605,40 +623,21 @@ def progress(log_text):
 def episodes(logs=True):
     out = []
     for p in sorted(OUT.glob("*/app.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        st = json.loads(p.read_text())
+        st = load_state(p.parent.name)
+        if not st:
+            continue
         st["name"] = p.parent.name
         st["running"] = st["name"] in jobs
-        lg = p.parent / "app.log"
-        st["log"] = lg.read_text()[-3000:] if logs and lg.exists() else ""
+        st["log"] = tail(p.parent / "app.log") if logs else ""
         st["photo_set"] = (p.parent / "photo.jpg").exists()
         st["review_url"] = page(st["name"], "posts.html")
         st["has_kit"] = (p.parent / "kit" / "kit.html").exists()
-        st["kit_url"] = page(st["name"], "kit/kit.html")
         st["kit"] = st.get("kit") or DEFAULT_KIT
-        st["all_posted"] = all_posted(p.parent)
         st["desk"] = desk_info(p.parent)
         st["progress"] = progress(st["log"]) if st["running"] and st.get("step") == "finish" else None
         st["no_covers"] = st.get("status") == "done" and (p.parent / "kit").is_dir() and not any((p.parent / "kit").glob("*/cover *.png"))
         out.append(st)
     return out
-
-
-SW = """// Offcuts, installed as an app: everything comes live from Offcuts on this Mac; when it isn't running,
-// say how to start it instead of the browser's own error page.
-self.addEventListener("install", e => self.skipWaiting());
-self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
-self.addEventListener("fetch", e => {
-  if (e.request.mode !== "navigate") return;
-  e.respondWith(fetch(e.request).catch(() => new Response(
-    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-     <title>Offcuts</title><body style="margin:0;height:100vh;display:grid;place-items:center;background:#0B0B0D;
-     color:#F2F1EE;font:16px system-ui;text-align:center"><div><h1 style="font-size:28px">Offcuts isn't running</h1>
-     <p style="color:#A3A4A9">Open Offcuts from the Dock or your Offcuts folder, then press Try again.</p>
-     <button onclick="location.reload()" style="font:inherit;padding:9px 18px;border-radius:8px;border:0;
-     background:#EDEBE6;color:#111214;font-weight:700;cursor:pointer">Try again</button></div>`,
-    { headers: { "Content-Type": "text/html; charset=utf-8" } })));
-});
-"""
 
 
 # ------------------------------------------------------------------- the server
@@ -733,24 +732,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/":
             html = (ROOT / "assets" / "app.html").read_text().replace("/*STUDIO*/null", json.dumps(studio()))
             return self.send(200, html.encode(), "text/html; charset=utf-8")
-        if u.path == "/manifest.webmanifest":  # so the browser can install Offcuts as an app with its own window
-            st = studio()
-            return self.send(200, json.dumps({
-                "name": st["name"], "short_name": st["name"], "description": st.get("tagline", ""),
-                "start_url": "/", "scope": "/", "display": "standalone", "id": "/",
-                "background_color": st.get("colors", {}).get("bg", "#0B0B0D"),
-                "theme_color": st.get("colors", {}).get("bg", "#0B0B0D"),
-                "icons": [{"src": f"/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png", "purpose": "any"}
-                          for n in (192, 512)]}).encode(), "application/manifest+json")
-        m = re.fullmatch(r"/icon-(\d+)\.png", u.path)
-        if m and studio().get("icon") and int(m[1]) in (180, 192, 512):
-            from io import BytesIO
-            from PIL import Image
-            n, buf = int(m[1]), BytesIO()
-            Image.open(ROOT / studio()["icon"]).convert("RGBA").resize((n, n), Image.LANCZOS).save(buf, "PNG")
-            return self.send(200, buf.getvalue(), "image/png")
-        if u.path == "/sw.js":  # the installed app's helper: says so plainly when Offcuts isn't running
-            return self.send(200, SW.encode(), "text/javascript")
+        if u.path == "/favicon.svg" and (ROOT / "assets/brand/offcuts-favicon.svg").exists():
+            return self.send_file(ROOT / "assets/brand/offcuts-favicon.svg")
         if u.path == "/logo" and studio().get("logo"):
             f = ROOT / studio()["logo"]
             kind = {".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(f.suffix.lower())
@@ -760,10 +743,10 @@ class Handler(BaseHTTPRequestHandler):
             k = next((k for k in kits() if k["name"] == unquote(u.path[10:])), None)
             if k and k.get("logo"):
                 return self.send_file(KITS / k["name"] / k["logo"])
+        if u.path == "/api/sources":  # every video and music track in Source files, subfolders included
+            return self.send(200, sources())
         if u.path == "/api/kits":
             return self.send(200, {"kits": kits(), "last": settings().get("kit") or DEFAULT_KIT})
-        if u.path == "/api/calendar":
-            return self.send(200, {"posts": calendar(), "upload": UPLOAD})
         if u.path == "/api/state":
             return self.send(200, {"episodes": episodes(), "next_start": next_start(), "auto_pick": bool(can_pick()),
                                   "mode": pick_mode(), "has_claude": bool(claude_cli()),
@@ -875,11 +858,11 @@ class Handler(BaseHTTPRequestHandler):
         if not st:
             raise ValueError("no such episode")
         if path == "/api/continue":  # after the picks are in, or the review is saved
-            if st.get("waiting") == "picks" and not has_picks(name):
+            if st.get("waiting") == "picks" and not has_picks(name) and not can_pick():
                 raise ValueError("no clips picked yet: ask Claude in chat to pick the clips for " + name)
             if st.get("waiting") == "review":
                 if not newest_saved(name):
-                    raise ValueError("press Save my choices on the review page first (it goes to Downloads)")
+                    raise ValueError("open the review and press Save and make the clips")
                 st["step"] = "finish"
             st["waiting"] = None
             save_state(name, st)
@@ -889,18 +872,6 @@ class Handler(BaseHTTPRequestHandler):
             (OUT / name / "posts-saved.json").write_text(json.dumps(b["posts"], indent=1, ensure_ascii=False))
             if b.get("go") and st.get("waiting") == "review" and name not in jobs:
                 st.update(step="finish", waiting=None); save_state(name, st); start(name)
-            return {"ok": True}
-        if path == "/api/posted":  # a platform ticked as posted (or scheduled) on the calendar
-            f = OUT / name / "posted.json"
-            posted = json.loads(f.read_text()) if f.exists() else {}
-            posted.setdefault(str(b["clip"]), {})[b["platform"]] = bool(b.get("done"))
-            f.write_text(json.dumps(posted, indent=1))
-            return {"ok": True}
-        if path == "/api/reveal":  # show one of the episode's files in Finder, ready to drag into a website
-            f = Path(os.path.normpath(OUT / name / b.get("path", "")))
-            if not f.is_relative_to(OUT / name) or not f.exists():
-                raise ValueError("can't find that file any more")
-            subprocess.run(["open", "-R", str(f)])
             return {"ok": True}
         if path == "/api/desk":  # send (again) to the Posting Desk: only new or changed files go up
             if name in jobs:
@@ -917,8 +888,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tidy":
             if name in jobs or st.get("status") != "done":
                 raise ValueError("this episode isn't finished yet")
-            if not all_posted(OUT / name):
-                raise ValueError("tick every post as Posted on the calendar first")
             freed = tidy(name, st)
             return {"ok": True, "freed_mb": round(freed / 1e6)}
         if path == "/api/cancel":  # stop the episode and put its working files in the Bin (the source video stays)
@@ -971,8 +940,7 @@ class Handler(BaseHTTPRequestHandler):
             save_state(name, st)
             return {"ok": True}
         if path == "/api/open":
-            what = {"review": OUT / name / "posts.html", "kit": OUT / name / "kit" / "kit.html",
-                    "folder": OUT / name}.get(b.get("what"))
+            what = {"folder": OUT / name}.get(b.get("what"))
             if b.get("what") == "zip":
                 z = episode_zip(name, st) or find_zip(name, st.get("guest"))
                 if not z:
@@ -1002,13 +970,17 @@ def main():
             "Brand kits       One folder per client or show: its logo and colours, made in Offcuts (Brand kits).\n"
             "Working files    Offcuts' own workings (transcripts, clips, covers). No need to open it.\n"
             "App              The program itself. Leave it be.\n\n"
-            "Day to day, open Offcuts: the Calendar shows each day's posts, ready to copy and drag in.\n")
+            "When an episode is finished, it goes to the Posting Desk: send its client link to whoever posts.\n")
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     for name in [p.parent.name for p in OUT.glob("*/app.json")]:  # videos moved into Source files since
         try:
             refind_video(name, load_state(name))
         except Exception:
             pass
+    for name in [p.parent.name for p in OUT.glob("*/app.json")]:  # an upload cut off when Offcuts closed
+        st = load_state(name)
+        if st.get("desk_sending"):
+            st.pop("desk_sending"); st["desk_error"] = "Offcuts was closed during the upload: upload it again"; save_state(name, st)
     for name in [p.parent.name for p in OUT.glob("*/app.json")]:  # carry on with anything that was running
         if load_state(name).get("status") in ("running", "queued"):
             start(name)

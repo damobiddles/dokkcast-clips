@@ -1,68 +1,39 @@
 #!/usr/bin/env python3
-"""Social posting: approve clips and copy, then schedule them through Postiz.
+"""Posts: plan the posting dates, review and approve the clips, make the posting kit and zip.
+(dokkdesk.py puts a finished episode on the Posting Desk.)
 
-    python dokkpost.py plan Marcela                 # posts.json from the clips + copy.json, one clip per weekday
+    python dokkpost.py plan Marcela                 # posts.json from the clips + copy.json, one clip per posting day
     python dokkpost.py plan Marcela --start 2026-11-02 --time 12:00 --days mon,wed,fri
-    python dokkpost.py review Marcela               # writes output/Marcela/posts.html to tick clips and edit copy
-    python dokkpost.py review Marcela --music ~/Movies/Dokkcast/track.wav   # same, with a music slider to set the mix
+    python dokkpost.py review Marcela --music ~/Movies/track.wav   # posts.html: framing, music level, captions, Approve
     python dokkpost.py apply Marcela ~/Downloads/posts.json   # take the choices saved from posts.html
-    python dokkpost.py kit Marcela                  # posting kit to upload by hand: output/Marcela/kit/
-    python dokkpost.py zip Marcela                  # the kit as Dokkcast posts - <guest>.zip in Ready to post
+    python dokkpost.py finish Marcela --music ~/Movies/track.wav   # render approved clips, covers, kit, zip
+    python dokkpost.py kit Marcela                  # just the posting kit: output/Marcela/kit/
+    python dokkpost.py zip Marcela                  # just the zip, in Ready to post
     python dokkpost.py move-off Marcela             # move posts off days off (brand.json social "off", e.g. Christmas)
-    python dokkpost.py finish Marcela --music ~/Movies/Dokkcast/track.wav   # render approved clips, graphics, kit, zip
-    python dokkpost.py channels                     # check the Postiz login and list connected accounts
-    python dokkpost.py schedule Marcela             # dry run: what would go out, and each channel's rules
-    python dokkpost.py schedule Marcela --go        # upload approved clips and schedule them in Postiz
-
-The kit needs no Postiz: one folder per posting day with each platform's video and caption, and
-kit.html with copy buttons and upload links, to post or schedule by hand in each app.
-
-Nothing is sent to Postiz unless a post is approved in posts.json and schedule is run with --go.
-Posts already sent are remembered in posts.json, so running schedule again only sends new approvals.
 
 The review page works before the clips are rendered too: until a clip file exists it plays that
 stretch of the episode instead. Clips left unapproved are marked skip in plan.json by apply, so
-finish only renders the approved ones.
+finish only renders the approved ones. The music level saved from the page is what the clips are
+rendered with (plan.json "music_db").
 
-With a music track (review --music, or one already given to render/finish) the review page gets a
-music slider: it plays the episode with the track underneath at that level, and the level saved
-from the page is what the clips are rendered with (plan.json "music_db").
-
-Copy lives in output/<name>/copy.json, written alongside the clips:
+Copy lives in output/<name>/copy.json, written by dokkpick.py:
 
     {"1": {"tiktok": "...", "instagram": "...", "linkedin": "...", "youtube_title": "...", "youtube": "..."}}
 
-Which clip shape each platform gets, the posting time zone and per-platform Postiz settings are in
-brand.json under "social". Needs the Postiz CLI (npm install -g postiz) and `postiz auth:login`.
+Which clip shape each platform gets, the posting days, time and time zone are in brand.json "social".
 """
 import argparse, base64, json, os, re, shutil, subprocess, sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-from dokkclip import FILL_LOGO, READY, ROOT, STUDIO, day_off, layout_brand, load_brand
+from dokkclip import FILL_LOGO, FOLLOW_FILL, LOGO_SIZE, camera_runs, episode_sides, talkers, READY, ROOT, STUDIO, day_off, layout_brand, load_brand
 from dokkepisode import load_plan
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-# Postiz integration identifiers for each platform we post to
-IDENTIFIERS = {"tiktok": ["tiktok"], "instagram": ["instagram", "instagram-standalone"],
-               "youtube": ["youtube"], "linkedin": ["linkedin-page", "linkedin"]}
 
 
 def work_dir(name):
     return ROOT / "output" / name
-
-
-def postiz(*args):
-    """Run the Postiz CLI and return the JSON it prints after its one-line header."""
-    if not shutil.which("postiz"):
-        sys.exit("postiz not found: run `npm install -g postiz`, then `postiz auth:login`")
-    r = subprocess.run(["postiz", *map(str, args)], capture_output=True, text=True)
-    if r.returncode:
-        sys.exit(f"postiz {args[0]} failed:\n{(r.stderr or r.stdout)[-2000:]}")
-    out = r.stdout
-    i = min((k for k in (out.find("["), out.find("{")) if k >= 0), default=-1)
-    return json.loads(out[i:]) if i >= 0 else out
 
 
 # ------------------------------------------------------------------------ plan
@@ -161,11 +132,24 @@ def review(name, brand, music=None):
     words = json.loads((wd / "words.json").read_text()) if (wd / "words.json").exists() else []
     turns = json.loads((wd / "turns.json").read_text()) if (wd / "turns.json").exists() else []
     byid = {c["id"]: c for c in clips}
+    fl, sides = brand["layouts"].get("speaker", {}), None
+    plan_video = load_plan(wd).get("video")
     for p in data["posts"]:  # for the framing preview: who talks in it, how it's framed, and a line of its captions
         c = byid.get(p["clip"])
         if not c:
             continue
-        p["speakers"] = len({t["spk"] for t in turns if t["e"] > c["s"] and t["s"] < c["e"]}) or 1
+        who = talkers(turns, c["s"], c["e"]) if turns else []
+        p["speakers"] = len(who) or 1  # who really talks: two of them start on Follow speaker, one on Fill
+        everyone = talkers(turns, c["s"], c["e"], share=0) if turns else []
+        p["can_follow"] = len(everyone) > 1  # Follow speaker is offered whenever both are heard at all
+        who = who if len(who) > 1 else everyone
+        if len(who) > 1 and fl.get("follow"):  # where Follow speaker points the camera, for the preview
+            if sides is None:
+                sides = episode_sides(plan_video, turns, wd / "sides.json") if fl.get("speaker_sides") == "auto" \
+                    else {int(k): v for k, v in fl["speaker_sides"].items()}
+            ct = [dict(t, s=max(t["s"], c["s"]) - c["s"], e=min(t["e"], c["e"]) - c["s"]) for t in turns
+                  if t["e"] > c["s"] and t["s"] < c["e"] and t["spk"] in who]
+            p["runs"] = [[round(a, 2), fl["speaker_x"][sides.get(spk, "left")]] for a, spk in camera_runs(ct, fl["min_hold"])]
         p["frame"] = c.get("frame") or {}
         p["sample"] = [w["w"] for w in words if c["s"] <= w["s"] < c["e"] and not re.match(r"[(\[]", w["w"])][:3]
     if ep.get("music") and Path(ep["music"]).exists() and mcfg.get("on", True):
@@ -186,12 +170,12 @@ def look(brand):
     out = {"top": brand["canvas"]["bg_top"], "bottom": brand["canvas"]["bg_bottom"],
            "text": brand["captions"]["color"], "hi": brand["captions"]["highlight"],
            "logo": f"data:{kind};base64," + base64.b64encode(f.read_bytes()).decode() if logo and kind and f.is_file() else None,
-           "shapes": {}, "fill_logo": FILL_LOGO}
+           "shapes": {}, "fill_logo": FILL_LOGO, "follow_fill": FOLLOW_FILL}
 
     def geo(name):
         L = brand["layouts"][name]; b = layout_brand(brand, L)
         return {"w": b["canvas"]["width"], "h": b["canvas"]["height"], "logo_y": L["logo_center_y"],
-                "logo_w": b["logo"]["width"], "cap_y": L["captions_center_y"], "cap_size": b["captions"]["size"],
+                "logo_w": b["logo"]["width"] * b["logo"].get("scale", LOGO_SIZE / 100), "cap_y": L["captions_center_y"], "cap_size": b["captions"]["size"],
                 "follow": bool(L.get("follow")), "window": L.get("window_width"), "video_y": L.get("video_center_y"),
                 "offset": L.get("video_y_offset", 0)}
     for shape, layout in brand["clips"]["formats"].items():
@@ -272,6 +256,33 @@ UPLOAD = {"tiktok": "https://www.tiktok.com/tiktokstudio/upload",
           "linkedin": "https://www.linkedin.com/feed/?shareActive=true"}
 
 
+DESK_MB = 19  # the shared posting page takes files up to 20 MB
+
+
+def desk(f):
+    """A copy under DESK_MB of a clip that's bigger, for the online posting page, which posts that exact
+    file: full size and frame rate, a two-pass bitrate that just fits. Goes in the kit as "<shape>-desk.mp4"."""
+    out = f.with_name(f"{f.stem}-desk.mp4")
+    if f.stat().st_size <= DESK_MB * 1e6:
+        return None
+    if out.exists() and out.stat().st_mtime >= f.stat().st_mtime:
+        return out
+    dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)],
+                               capture_output=True, text=True).stdout or 0)
+    if not dur:
+        return None
+    kbps = int((DESK_MB * 1e6 * 8 / dur - 128e3) * 0.95 / 1000)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        log = str(Path(tmp) / "pass")
+        common = ["ffmpeg", "-v", "error", "-y", "-i", str(f), "-c:v", "libx264", "-b:v", f"{kbps}k",
+                  "-preset", "medium", "-pix_fmt", "yuv420p", "-passlogfile", log]
+        subprocess.run(common + ["-pass", "1", "-an", "-f", "mp4", os.devnull], check=True)
+        subprocess.run(common + ["-pass", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)], check=True)
+    print(f"{out.name}: {out.stat().st_size / 1e6:.1f} MB for the posting page")
+    return out
+
+
 def kit(name, brand):
     """Folder per post with each platform's video and caption, plus kit.html, for posting by hand."""
     wd = work_dir(name)
@@ -307,6 +318,12 @@ def kit(name, brand):
                     os.link(src, dst)  # no extra disk space
                 except OSError:
                     shutil.copy2(src, dst)
+            dk = desk(src)  # made once next to the clip, then linked in like it
+            if dk and not (d / f"{shape}-desk.mp4").exists():
+                try:
+                    os.link(dk, d / f"{shape}-desk.mp4")
+                except OSError:
+                    shutil.copy2(dk, d / f"{shape}-desk.mp4")
             p["files"][pl] = f"{p['dir']}/{shape}.mp4"  # relative, so the kit still works when the folder is moved or synced
             cap = (f"Title: {p['copy'].get('youtube_title', '')}\n\n" if pl == "youtube" else "") + p["copy"][pl]
             (d / f"{pl}.txt").write_text(cap + "\n")
@@ -316,6 +333,12 @@ def kit(name, brand):
             g = wd / "graphics" / f"{name}_clip{p['clip']}_{shape}.png"
             if g.exists():
                 shutil.copy2(g, d / f"cover {shape}.png")
+    social = brand["social"]  # a how-to for whoever does the posting (e.g. an intern), in the folder they get
+    days = ", ".join(d.strip()[:3].capitalize() for d in social["days"].split(","))
+    days = "weekdays" if days == "Mon, Tue, Wed, Thu, Fri" else days
+    (out / "How to post.txt").write_text((ROOT / "assets" / "how-to-post.txt").read_text().format(
+        show=brand["show"]["name"], days=days, time=social["time"],
+        tz="UK time" if social["tz"] == "Europe/London" else social["tz"]))
     data["posts"], data["upload"], data["shapes"] = posts, UPLOAD, brand["social"]["shapes"]
     (out / "kit.html").write_text(studio_page((ROOT / "assets" / "kit.html").read_text().replace("/*POSTS*/null", json.dumps(data)), brand))
     print(f"{len(posts)} posts{'' if any(p['approved'] for p in posts) else ' (none approved yet, so all of them)'}"
@@ -325,6 +348,10 @@ def kit(name, brand):
 def make_zip(name, title=None, brand=None):
     """The kit as one zip for Slack, with real files (not links) inside."""
     wd = work_dir(name)
+    if not (wd / "kit").exists():  # a zip stopped halfway leaves the kit under the zip's name: put it back
+        left = [d for d in wd.glob("* - *") if d.is_dir() and (d / "kit.html").exists()]
+        if len(left) == 1:
+            left[0].rename(wd / "kit")
     if not (wd / "kit" / "kit.html").exists():
         sys.exit(f"no kit yet: run `dokkpost.py kit {name}` first")
     if not title:
@@ -338,10 +365,18 @@ def make_zip(name, title=None, brand=None):
     if z.exists() and str(z) != mine:  # another episode's zip (same show and guest): never write over it
         z = z.with_name(f"{z.stem} ({name}).zip")
     z.unlink(missing_ok=True)
-    if shutil.which("ditto"):
-        subprocess.run(["ditto", "-c", "-k", "--keepParent", str(wd / "kit"), str(z)], check=True)
-    else:
-        shutil.make_archive(str(z.with_suffix("")), "zip", wd, "kit")
+    # inside the zip the folder has the zip's own name, so it unzips to "<show> posts - <guest>", not "kit"
+    named = wd / z.stem
+    if named.exists():
+        raise SystemExit(f"{named} is in the way of making the zip: move it out of the episode folder")
+    (wd / "kit").rename(named)
+    try:
+        if shutil.which("ditto"):
+            subprocess.run(["ditto", "-c", "-k", "--keepParent", str(named), str(z)], check=True)
+        else:
+            shutil.make_archive(str(z.with_suffix("")), "zip", wd, named.name)
+    finally:
+        named.rename(wd / "kit")
     (wd / "zip.txt").write_text(str(z))  # so the app knows which zip is this episode's
     print(f"{z} ({z.stat().st_size / 1e6:.0f} MB)")
     return z
@@ -368,65 +403,9 @@ def finish(name, brand, music=None, title=None):
     shutil.rmtree(wd / ".work", ignore_errors=True)  # the renders' in-between files: often a gigabyte or more
 
 
-# -------------------------------------------------------------------- schedule
-def channels(brand, quiet=False):
-    """Map each platform to a connected Postiz account: brand.json social.channels wins, else the only match."""
-    found = postiz("integrations:list")
-    if not quiet:
-        for i in found:
-            print(f"{i['identifier']:22} {i['id']}  {i.get('name', '')}{'  (disabled)' if i.get('disabled') else ''}")
-    pick = {}
-    for pl in brand["social"]["platforms"]:
-        want = brand["social"].get("channels", {}).get(pl)
-        hits = [i for i in found if (i["id"] == want if want else i["identifier"] in IDENTIFIERS[pl]) and not i.get("disabled")]
-        if len(hits) == 1:
-            pick[pl] = hits[0]
-        elif not quiet:
-            print(f"{pl}: {'no connected account' if not hits else 'more than one account, set social.channels.' + pl + ' in brand.json'}")
-    return pick
-
-
-def settings_for(pl, post, brand):
-    s = json.loads(json.dumps(brand["social"]["settings"].get(pl, {})))
-    if pl == "youtube":
-        s["title"] = post["copy"].get("youtube_title") or post["title"]
-    return s
-
-
-def schedule(name, brand, go=False):
-    wd = work_dir(name)
-    data = json.loads((wd / "posts.json").read_text())
-    tz = ZoneInfo(data.get("tz", "Europe/London"))
-    todo = [(p, pl) for p in data["posts"] if p["approved"] for pl, on in p["platforms"].items()
-            if on and pl not in p.get("sent", {})]
-    if not todo:
-        sys.exit("nothing to send: no approved posts that haven't been scheduled already")
-    pick = channels(brand, quiet=True)
-    # each channel's own rules say which settings apply; a setting that doesn't is dropped silently by Postiz
-    rules = {pl: postiz("integrations:settings", ch["id"]) for pl, ch in pick.items()}
-    (wd / "postiz-settings.json").write_text(json.dumps(rules, indent=1))
-    now = datetime.now(tz)
-    for p, pl in todo:
-        when = datetime.fromisoformat(p["when"]).replace(tzinfo=tz)
-        f = wd / "clips" / f"{name}_clip{p['clip']}_{brand['social']['shapes'][pl]}.mp4"
-        problem = ("no connected account" if pl not in pick else "clip file missing" if not f.exists()
-                   else "date is in the past" if when < now else "")
-        print(f"{'SKIP ' if problem else ''}clip {p['clip']} -> {pl:9} {when:%a %d %b %H:%M} {f.name}"
-              + (f"  ({problem})" if problem else ""))
-        if problem or not go:
-            continue
-        media = postiz("upload", f)["path"]
-        res = postiz("posts:create", "-c", p["copy"][pl], "-m", media, "-s", when.astimezone(ZoneInfo("UTC")).isoformat(),
-                     "-i", pick[pl]["id"], "--settings", json.dumps(settings_for(pl, p, brand)))
-        p.setdefault("sent", {})[pl] = {"at": datetime.now(tz).isoformat(timespec="seconds"), "media": media, "result": res}
-        (wd / "posts.json").write_text(json.dumps(data, indent=1))  # save after each so a failure doesn't resend
-    if not go:
-        print(f"\ndry run: nothing sent. Channel rules saved to {wd / 'postiz-settings.json'}. Add --go to schedule.")
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["plan", "review", "apply", "kit", "zip", "finish", "channels", "schedule", "move-off"])
+    p.add_argument("command", choices=["plan", "review", "apply", "kit", "zip", "finish", "move-off"])
     p.add_argument("target", nargs="?", help="the episode name (as in output/<name>)")
     p.add_argument("file", nargs="?", help="apply: posts.json saved from posts.html")
     p.add_argument("--start", help="plan: first posting day, YYYY-MM-DD (default tomorrow)")
@@ -434,11 +413,10 @@ def main():
     p.add_argument("--days", help="plan: posting days, e.g. mon,wed,fri")
     p.add_argument("--music", help="review, finish: music file to put under the clips")
     p.add_argument("--title", help="zip, finish: name in the zip file, e.g. \"Marcela Fiuza (GLP-1)\"")
-    p.add_argument("--go", action="store_true", help="schedule: really upload and schedule")
     p.add_argument("--brand", default=str(ROOT / "brand.json"))
     a = p.parse_args()
     brand = load_brand(a.brand, a.target and Path(a.target).stem)
-    if a.command != "channels" and not a.target:
+    if not a.target:
         p.error("give the episode name")
     name = a.target and Path(a.target).stem
     if a.command == "plan":
@@ -455,10 +433,6 @@ def main():
         move_off(name, brand)
     elif a.command == "finish":
         finish(name, brand, a.music, a.title)
-    elif a.command == "channels":
-        channels(brand)
-    else:
-        schedule(name, brand, a.go)
 
 
 if __name__ == "__main__":

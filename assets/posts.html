@@ -14,14 +14,14 @@
   .summary { color: var(--dim); font-size: 13px; margin-top: 4px; }
   main { padding: 0 16px 90px; }
   @media (max-width: 640px) { .post { grid-template-columns: 1fr !important; } .pv { max-width: 280px; } }
-  .post { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin: 14px 0; display: grid; grid-template-columns: 200px 1fr; gap: 14px; }
+  .post { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin: 14px 0; display: grid; grid-template-columns: 240px 1fr; gap: 14px; }
   .post.off { opacity: .6; }
   .post.ok { border-color: var(--ok); }
 
-  .post { grid-template-columns: 240px 1fr; }
   .frame { position: relative; width: 100%; aspect-ratio: 9 / 16; background: #000; border-radius: 8px; overflow: hidden;
     container-type: inline-size; cursor: pointer; touch-action: none; user-select: none; }
   .frame video { position: absolute; background: #000; pointer-events: none; }
+  .frame.follow video { transition: left .5s ease-in-out; }
   .frame .logo { position: absolute; left: 50%; transform: translate(-50%, -50%); pointer-events: none; }
   .frame .cap { position: absolute; left: 4%; right: 4%; transform: translateY(-50%); text-align: center; pointer-events: none;
     font: 800 calc(var(--fs) * 100cqw) / 1.1 Manrope, system-ui, sans-serif; text-shadow: 0 0.6cqw 1cqw rgba(0,0,0,.6); }
@@ -97,7 +97,7 @@ if (M) {
   document.getElementById("mix").style.display = "flex";
   document.getElementById("track").textContent = M.name;
   const show = () => { out.textContent = `${M.db} dB`; lv.value = M.db; music.volume = vol(M.db); };
-  lv.oninput = () => { M.db = +lv.value; show(); };
+  lv.oninput = () => { M.db = +lv.value; show(); dirty = true; };
   show();
 }
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -116,6 +116,10 @@ function counter(el, box, limit) {
 }
 
 const list = document.getElementById("posts");
+let dirty = false;  // changes not saved yet
+list.addEventListener("input", () => dirty = true);
+list.addEventListener("change", () => dirty = true);
+
 function draw() {
   list.innerHTML = "";
   for (const p of D.posts) {
@@ -147,11 +151,18 @@ function draw() {
     const mus = d.querySelector(".mus input");
     const s0 = p.src ? parseFloat(p.src.split("#t=")[1]) : 0, s1 = p.src ? parseFloat(p.src.split(",")[1]) : 0;
     const geo = () => L.shapes[shape] || null;
-    const modes = () => (p.speakers > 1 && geo() && geo().own.follow) ? ["auto", "fit", "fill"] : ["fit", "fill"];
+    const modes = () => ((p.can_follow ?? p.speakers > 1) && geo() && geo().own.follow) ? ["auto", "fit", "fill"] : ["fit", "fill"];
     const MODE = { auto: "Follow speaker", fit: "Whole shot", fill: "Fill" };
     const mode = () => {
       const m = (p.frame[shape] || {}).mode || (p.speakers > 1 ? "auto" : "fill");
       return modes().includes(m) ? m : "fit";
+    };
+    const filled = () => mode() === "fill" || (mode() === "auto" && !!L.follow_fill);  // the picture fills the frame
+    const followX = () => {  // the speaker's place across the picture now (p.runs: [seconds into the clip, x])
+      if (!p.runs || !p.runs.length) return null;
+      const t = v.currentTime - s0; let x = p.runs[0][1];
+      for (const [at, rx] of p.runs) if (at <= t) x = rx;
+      return x;
     };
     const xpos = () => (p.frame[shape] || {}).x ?? 0.5;
     const showingMade = () => made[shape] && !reframed[shape];
@@ -167,23 +178,27 @@ function draw() {
       logo.hidden = !(over && L.logo); cap.hidden = !over || !p.sample || !p.sample.length;
       if (L.logo) {
         logo.src = L.logo;
-        const fl = mode() === "fill" && L.fill_logo;  // filled: smaller, in the top left corner, as the render does
+        const fl = filled() && L.fill_logo;  // over the picture: smaller, in the top left corner, as the render does
         Object.assign(logo.style, fl ? { width: pct(g.logo_w * fl.scale, g.w), left: pct(fl.margin, g.w), top: pct(fl.margin, g.h), transform: "none" }
           : { width: pct(g.logo_w, g.w), left: "50%", top: pct(g.logo_y, g.h), transform: "" });
       }
       cap.style.top = pct(g.cap_y, g.h); cap.style.setProperty("--fs", g.cap_size / g.w);
       cap.innerHTML = (p.sample || []).map((w, i) => i === 1 ? `<b style="color:${L.hi}">${esc(w)}</b>` : esc(w)).join(" ");
-      cap.style.color = L.text; cap.classList.toggle("outlined", mode() === "fill");
+      cap.style.color = L.text; cap.classList.toggle("outlined", filled());
+      fr.classList.toggle("follow", mode() === "auto" && !showingMade());
       if (!over) { Object.assign(v.style, { left: 0, top: 0, width: "100%", height: "100%", objectFit: "contain" }); dims = null; }
       else {
         const vw = v.videoWidth || 16, vh = v.videoHeight || 9;
         let ww, left, top;
         if (mode() === "fill") ww = Math.min(vw, vh * g.w / g.h);
-        else if (mode() === "auto") ww = g.window <= 1 ? g.window * vw : Math.min(g.window, vw);
+        else if (mode() === "auto") ww = L.follow_fill ? Math.min(vw, vh * g.w / g.h) : g.window <= 1 ? g.window * vw : Math.min(g.window, vw);
         else ww = vw;
         const W = vw * g.w / ww, H = vh * g.w / ww;  // the whole picture at that scale
         if (mode() === "fill") { left = Math.max(g.w - W, Math.min(0, g.w / 2 - xpos() * W)); top = (g.h - H) / 2; }
-        else if (mode() === "auto") { left = (g.w - W) / 2; top = g.video_y - H / 2; }
+        else if (mode() === "auto") {  // centred on whoever's talking at this point, as the render pans
+          const fx = followX(), cx = fx == null ? (g.w - W) / 2 : g.w / 2 - fx * W;
+          left = Math.max(Math.min(0, g.w - W), Math.min(Math.max(0, g.w - W), cx)); top = L.follow_fill ? (g.h - H) / 2 : g.video_y - H / 2;
+        }
         else { left = 0; top = (g.h - H) / 2 + (g.offset || 0); }
         dims = { W, ww, vw, g };
         Object.assign(v.style, { left: pct(left, g.w), top: pct(top, g.h), width: pct(W, g.w), height: pct(H, g.h), objectFit: "fill" });
@@ -198,7 +213,7 @@ function draw() {
     }
     function setFrame(ch) {
       p.frame[shape] = Object.assign({ mode: mode(), x: xpos() }, ch);
-      reframed[shape] = true;
+      reframed[shape] = true; dirty = true;
       setSrc(); layout();
     }
     function setSrc() {
@@ -222,7 +237,7 @@ function draw() {
       const px = fr.clientWidth / dims.g.w;  // screen pixels per canvas pixel
       const half = dims.ww / dims.vw / 2;
       p.frame[shape] = { mode: "fill", x: Math.max(half, Math.min(1 - half, drag.x - dx / (dims.W * px))) };
-      reframed[shape] = true; layout();
+      reframed[shape] = true; dirty = true; layout();
     });
     fr.addEventListener("pointerup", () => {
       if (drag && !drag.moved) v.paused ? v.play() : v.pause();
@@ -234,7 +249,9 @@ function draw() {
     };
     v.addEventListener("play", () => { fr.classList.add("playing"); document.querySelectorAll("video").forEach(o => o !== v && o.pause()); });
     v.addEventListener("pause", () => fr.classList.remove("playing"));
+    let lastX = null;
     v.addEventListener("timeupdate", () => {
+      if (mode() === "auto" && !showingMade() && followX() !== lastX) { lastX = followX(); layout(); }
       const f = showingMade() ? v.currentTime / (v.duration || 1) : (v.currentTime - s0) / ((s1 - s0) || 1);
       bar.style.width = Math.max(0, Math.min(100, f * 100)) + "%";
     });
@@ -278,7 +295,11 @@ function draw() {
 }
 draw();
 
-document.getElementById("all").onclick = () => { D.posts.forEach(p => p.approved = true); draw(); };
+document.getElementById("all").onclick = () => {
+  D.posts.forEach(p => p.approved = true); dirty = true;
+  document.querySelectorAll(".post").forEach(d => { d.className = "post ok"; d.querySelector(".ap").checked = true; });
+  summary();
+};
 // opened through the app: save straight back to it, no Downloads
 const APP = location.protocol.startsWith("http");
 const msg = document.getElementById("msg");
@@ -289,7 +310,7 @@ if (APP) {
 }
 function choices() {
   const out = JSON.parse(JSON.stringify(D));
-  delete out.shapes; out.posts.forEach(p => { delete p.files; delete p.src; delete p.music_at; delete p.sample; delete p.speakers; });
+  delete out.shapes; out.posts.forEach(p => { delete p.files; delete p.src; delete p.music_at; delete p.sample; delete p.speakers; delete p.can_follow; delete p.runs; });
   delete out.look;
   if (M) out.music_db = M.db;
   delete out.music;
@@ -299,9 +320,13 @@ async function toApp(go) {
   const r = await fetch("/api/save", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name: D.episode, posts: choices(), go }) });
   if (!r.ok) { msg.textContent = "Couldn't save: " + ((await r.json()).error || "is the app still open?"); return; }
+  dirty = false;
   if (go) { music && music.pause(); location.href = "/#episodes"; }
   else msg.textContent = "Saved. Make the clips when you're ready.";
 }
+document.getElementById("back").onclick = e => {
+  if (dirty && !confirm("Leave without saving? Your changes on this page will be lost.")) e.preventDefault();
+};
 document.getElementById("make").onclick = () => {
   const n = D.posts.filter(p => p.approved).length;
   if (!n) { msg.textContent = "Tick Approve on the clips to make first."; return; }
