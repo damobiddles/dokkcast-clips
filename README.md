@@ -2,7 +2,7 @@
 
 Turns a podcast episode into a month of social posts: short captioned clips in portrait (TikTok,
 Instagram, YouTube Shorts) and square (LinkedIn), a cover graphic for each, the captions to post with
-them, a posting calendar and one zip to share. Made by MBMS Podcast Studio; each client or show has
+them and one zip, then hands them to Posting Desk for whoever does the posting. Made by MBMS Podcast Studio; each client or show has
 its own brand kit. Everything runs on the Mac it's on, and the video never leaves it.
 
 ## On the Mac
@@ -18,8 +18,10 @@ Everything lives in one folder, `~/Offcuts` (macOS won't let the app open Deskto
     Where things are.txt
 
 Set up once from `App/`: `./setup.sh` (ffmpeg, Python packages, ~700 MB of models), then
-`scripts/make_app.sh` for the Offcuts app and launcher. Offcuts is a small local web app on
-http://127.0.0.1:8765 that Chrome can also install as an app; it answers only its own pages.
+`scripts/make_app.sh` for the Offcuts app and launcher. The app is its own window (a small Swift
+wrapper, `assets/mac/OffcutsWindow.swift`, built by make_app.sh with the Xcode command line tools)
+around a local server on http://127.0.0.1:8765 that answers only its own pages. Closing the window
+leaves the server running, so anything being made carries on; outside links open in the browser.
 
 ## An episode, start to finish
 
@@ -35,12 +37,11 @@ http://127.0.0.1:8765 that Chrome can also install as an app; it answers only it
    Every file is checked as it's made and made again once if it comes out empty or unreadable. If a clip
    still fails, the others carry on, the card names the clip and why, and **Retry** makes only what's
    missing or changed (`dokkepisode.py render <name> --only clips --force` remakes them all).
-6. **Calendar:** each day's post with its captions to copy and videos to drag in. Tick Posted; once all
-   are posted, **Tidy up** deletes the videos from Working files and keeps the zip.
-
-7. **Posting Desk:** with the desk's admin key added once (New episode, Posting Desk), each finished episode
-   goes straight onto the Posting Desk in its brand kit's client library, and the card has **Copy client link**.
+6. **Posting Desk:** with the desk's admin key added once (Settings), each finished episode goes straight
+   onto the Posting Desk in its brand kit's client library, and the card has **Copy client link**.
    **Send to the desk again** after a remake uploads only what changed (`dokkdesk.py <name>` by hand).
+   The zip in Ready to post has the same posts, a kit.html and a How to post.txt, for posting without the desk.
+   **Tidy up** (under More) then deletes the videos from Working files and keeps the zip.
 
 An episode card can also **Change brand** (no new transcription) or **Cancel project** (its working
 files go to the Bin; the video stays in Source files).
@@ -85,7 +86,7 @@ The app runs these; each also works on its own from `App/` with `.venv/bin/pytho
 
 | Tool | Does |
 |---|---|
-| `dokkapp.py` | the Offcuts app: episodes, review, calendar, brand kits |
+| `dokkapp.py` | the Offcuts app: episodes, review, brand kits, Posting Desk upload |
 | `dokkepisode.py prep <video>` | transcript, speakers and plan.json in output/<name>/ |
 | `dokkpick.py <name>` | Claude picks the clips and writes copy.json |
 | `dokkpost.py plan / review / apply / finish <name>` | posting dates, the review page, saved choices, make everything |
@@ -97,8 +98,7 @@ The app runs these; each also works on its own from `App/` with `.venv/bin/pytho
 | `dokkclip.py` | the shared rendering: captions, logo, background, layouts |
 
 Layouts, caption style, music level and posting days and times are in `brand.json`. `dokkepisode.py`
-can still make a full-length edit (`review`, then `render` without `--only clips`), and `dokkpost.py
-schedule` can post through Postiz, but neither is part of the routine.
+only makes clips now; the full-length edit and Postiz scheduling were removed (they are in git history).
 
 ## Final Cut: the full episode, before Offcuts
 

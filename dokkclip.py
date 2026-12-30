@@ -22,7 +22,9 @@ VIDEOS = STUDIO / "Source files" if STUDIO else Path("~/Movies/Dokkcast").expand
 READY = STUDIO / "Ready to post" if STUDIO else Path("~/Movies/Dokkcast").expanduser()
 KITS = STUDIO / "Brand kits" if STUDIO else ROOT / "brand-kits"  # one folder per client: kit.json and a logo
 DEFAULT_KIT = "The Dokkcast"
-FILL_LOGO = {"scale": 0.55, "margin": 60}  # a filled frame's logo: this much smaller, in the top left corner  # episodes from before brand kits
+FILL_LOGO = {"scale": 0.55, "margin": 60}  # a filled frame's logo: this much smaller, in the top left corner
+FOLLOW_FILL = True  # Follow speaker fills the whole portrait frame too (False: the old band across the middle)
+LOGO_SIZE = 70  # a kit's logo, as a percentage of the layout's logo width, unless the kit sets "logo_size"
 # Homebrew's ffmpeg-full has libass for captions and is not on PATH by default
 for _d in ("/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"):
     if Path(_d).is_dir():
@@ -100,6 +102,14 @@ def read_kit(d):
     return dict(k, name=Path(d).name)
 
 
+def logo_scale(k):
+    """A kit's logo size (30 to 100 per cent of the layout's logo width) as a fraction."""
+    try:
+        return max(30, min(100, int(k.get("logo_size", LOGO_SIZE)))) / 100
+    except (TypeError, ValueError):
+        return LOGO_SIZE / 100
+
+
 def apply_kit(brand, d):
     k = read_kit(d)
     c = k.get("colors", {})
@@ -113,6 +123,7 @@ def apply_kit(brand, d):
         b["captions"]["color"] = c["text"]
     logo = Path(d) / k["logo"] if k.get("logo") else None
     b["logo"]["file"] = str(logo) if logo and logo.is_file() else None  # no logo: the clips go without one
+    b["logo"]["scale"] = logo_scale(k)
     pick = b.setdefault("pick", {})
     for f in ("show", "host", "host_role", "about", "notes"):
         if f in k:
@@ -286,7 +297,7 @@ def make_logo(brand, path):
     """The logo as a PNG at the layout's width (an SVG, PNG or JPEG); False when the brand has none."""
     if not brand["logo"].get("file"):
         return False
-    f, w = ROOT / brand["logo"]["file"], brand["logo"]["width"]
+    f, w = ROOT / brand["logo"]["file"], max(8, round(brand["logo"]["width"] * brand["logo"].get("scale", LOGO_SIZE / 100)))
     if f.suffix.lower() == ".svg":
         import cairosvg
         cairosvg.svg2png(url=str(f), write_to=str(path), output_width=w)
@@ -331,24 +342,66 @@ def diarize(video, out_json, models, speakers=2):
     return turns
 
 
-def estimate_sides(video, band, turns):
-    """Which speaker sits left/right? The one whose turns coincide with more motion on the right."""
+def estimate_sides(video, band, turns, fps=5):
+    """Which speaker sits left/right? The one whose turns coincide with more motion on the right.
+    Reads the picture as a stream, so a whole episode needs no more memory than a clip."""
     import numpy as np
     cw, ch, cx, cy = band
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-vf",
-                          f"crop={cw}:{ch}:{cx}:{cy},fps=5,scale=160:90,format=gray", "-f", "rawvideo", "-"],
-                         capture_output=True, check=True).stdout
-    f = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 90, 160).astype(np.float32)
-    d = np.abs(np.diff(f, axis=0))
-    left, right = d[:, :, :80].mean((1, 2)), d[:, :, 80:].mean((1, 2))
-    share = right / (left + right + 1e-6)
+    proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(video), "-vf",
+                             f"crop={cw}:{ch}:{cx}:{cy},fps={fps},scale=160:90,format=gray", "-f", "rawvideo", "-"],
+                            stdout=subprocess.PIPE)
+    shares, prev, size = [], None, 160 * 90
+    while True:
+        buf = proc.stdout.read(size * 200)
+        if len(buf) < size:
+            break
+        f = np.frombuffer(buf[:len(buf) // size * size], dtype=np.uint8).reshape(-1, 90, 160).astype(np.int16)
+        if prev is not None:
+            f = np.concatenate([prev[None], f])
+        d = np.abs(np.diff(f, axis=0))
+        left, right = d[:, :, :80].mean((1, 2)), d[:, :, 80:].mean((1, 2))
+        shares.append(right / (left + right + 1e-6))
+        prev = f[-1]
+    proc.wait()
+    share = np.concatenate(shares) if shares else np.zeros(0)
+    t = (np.arange(len(share)) + 1) / fps
+    spks = sorted({x["spk"] for x in turns})
+    on = {spk: np.zeros(len(share), bool) for spk in spks}
+    for x in turns:  # which frames each speaker talks in
+        on[x["spk"]][np.searchsorted(t, x["s"]):np.searchsorted(t, x["e"])] = True
+    count = sum(m.astype(int) for m in on.values()) if on else np.zeros(len(share), int)
     score = {}
-    for spk in sorted({t["spk"] for t in turns}):
-        idx = [i for i in range(len(share)) if any(t["spk"] == spk and t["s"] <= (i + 1) / 5 < t["e"] for t in turns)
-               and not any(t["spk"] != spk and t["s"] <= (i + 1) / 5 < t["e"] for t in turns)]
-        score[spk] = float(share[idx].mean()) if idx else 0.5
+    for spk in spks:
+        only = on[spk] & (count == 1)  # frames where just this speaker talks
+        score[spk] = float(share[only].mean()) if only.any() else 0.5
     order = sorted(score, key=score.get)
     return {spk: ("left" if k < len(order) / 2 else "right") for k, spk in enumerate(order)}, score
+
+
+def talkers(turns, s, e, share=0.15):
+    """The speakers who really talk between s and e: at least this share of it, so a stray "yeah" (or a
+    voice the speaker detection mixed up) doesn't make a solo stretch a conversation."""
+    secs = {}
+    for t in turns:
+        secs[t["spk"]] = secs.get(t["spk"], 0) + max(0, min(e, t["e"]) - max(s, t["s"]))
+    total = sum(secs.values()) or 1
+    return sorted(k for k, v in secs.items() if v > 0 and v / total >= share) or sorted(k for k, v in secs.items() if v > 0)[:1]
+
+
+def episode_sides(video, turns, cache):
+    """Which speaker sits on which side, worked out once over the whole episode (more to go on than one
+    clip, where one speaker may barely talk) and kept in cache (the episode's sides.json)."""
+    cache = Path(cache)
+    if cache.exists():
+        try:
+            return {int(k): v for k, v in json.loads(cache.read_text()).items()}
+        except (ValueError, AttributeError):
+            pass
+    band = detect_crop(video)
+    sides, score = estimate_sides(video, tuple(map(int, band.split(":"))), turns)
+    print("speaker sides:", sides, {k: round(v, 2) for k, v in score.items()})
+    cache.write_text(json.dumps({str(k): v for k, v in sides.items()}))
+    return sides
 
 
 def camera_runs(turns, min_hold, step=0.1):
@@ -426,7 +479,7 @@ def layout_brand(brand, L):
     return b
 
 
-def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=None, frame=None):
+def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=None, frame=None, sides=None):
     """frame {"x": 0..1}: fill the whole canvas with the picture, its centre at x across it (set by dragging
     the preview on the review page), instead of the layout's own framing."""
     work.mkdir(parents=True, exist_ok=True)
@@ -457,10 +510,10 @@ def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=No
         # the logo goes smaller into the top corner, off the speaker's head
         brand["logo"]["width"] = round(brand["logo"]["width"] * FILL_LOGO["scale"])
     elif L["follow"]:
-        ww = L["window_width"]
+        ww = min(bw, round(bh * W / H / 2) * 2) if FOLLOW_FILL else L["window_width"]
         turns_json = Path(turns_json) if turns_json else ROOT / "output" / f"{Path(video).stem}.turns.json"
         turns = json.loads(turns_json.read_text()) if turns_json.exists() else diarize(video, turns_json, brand["models"])
-        sides = L["speaker_sides"]
+        sides = sides or L["speaker_sides"]
         if sides == "auto":
             sides, score = estimate_sides(video, (bw, bh, bx, by), turns)
             print("speaker sides (auto):", sides, {k: round(v, 2) for k, v in score.items()})
@@ -470,8 +523,12 @@ def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=No
         print("camera cuts:", [(round(t, 1), s) for t, s in runs])
         xexpr = pan_expression(runs, xs, L["lead"], L["pan_seconds"])
         vid_h = round(bh * W / ww / 2) * 2
-        vid_y = L["video_center_y"] - vid_h // 2
+        vid_y = (H - vid_h) // 2 if FOLLOW_FILL else L["video_center_y"] - vid_h // 2
         vfilter = f"crop={ww}:{bh}:x='{xexpr}':y={by},scale={W}:{vid_h}:flags=lanczos"
+        if FOLLOW_FILL:  # over the picture, like Fill: outlined captions, the logo smaller in the corner
+            cap = brand["captions"]
+            cap["outline"], cap["shadow"] = max(cap.get("outline", 0), 4), max(cap.get("shadow", 0), 3)
+            brand["logo"]["width"] = round(brand["logo"]["width"] * FILL_LOGO["scale"])
     else:
         vid_h = round(bh * W / bw / 2) * 2
         vid_y = (H - vid_h) // 2 + L["video_y_offset"]
@@ -483,7 +540,7 @@ def render(video, words_json, out_mp4, brand, work, layout="wide", turns_json=No
     inputs = ["-i", str(video), "-loop", "1", "-i", str(bg)]
     if make_logo(brand, logo):
         from PIL import Image
-        if frame is not None:
+        if frame is not None or (L["follow"] and FOLLOW_FILL):
             lx, logo_y = FILL_LOGO["margin"], FILL_LOGO["margin"]
         else:
             lx, logo_y = L.get("logo_x", "(W-w)/2"), L["logo_center_y"] - Image.open(logo).height // 2
